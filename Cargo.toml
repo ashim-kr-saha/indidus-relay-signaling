@@ -44,7 +44,7 @@ sha2 = { version = "0.11" }
 rust-embed = "8.3"
 mime_guess = "2.0"
 base64 = "0.22"
-rand = "0.10.1"
+rand = "0.8.6"
 spake2 = "0.4"
 hmac = "0.13"
 sha1 = "0.11"
