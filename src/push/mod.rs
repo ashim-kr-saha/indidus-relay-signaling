@@ -18,14 +18,30 @@ pub async fn push_stream(
     uri: Uri,
     Path(device_id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let _identity_id =
+    let identity_id =
         crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
             .await?;
 
+    let d_id_check = device_id.clone();
+    let owner_matches = state
+        .db_call(move |db| {
+            Ok(db
+                .get_device_by_id(&d_id_check)?
+                .is_some_and(|d| d.user_id == identity_id))
+        })
+        .await?;
+    if !owner_matches {
+        return Err(crate::Error::Auth(
+            "Not authorized to subscribe to this device push stream".to_string(),
+        ));
+    }
+
     let stream = stream::unfold((state, device_id), |(state, device_id)| async move {
         loop {
-            // Check mailbox
-            if let Ok(messages) = state.db.get_and_clear_mailbox(&device_id)
+            let d_id = device_id.clone();
+            if let Ok(messages) = state
+                .db_call(move |db| db.get_and_clear_mailbox(&d_id))
+                .await
                 && !messages.is_empty()
             {
                 let entries = messages

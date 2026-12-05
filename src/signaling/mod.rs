@@ -52,17 +52,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         };
 
         if let Some(content) = sig_msg.content {
-            handle_signaling_message(&state, content, &tx, &mut current_device_id).await;
+            handle_signaling_message(&state, content, &tx, &mut current_device_id, 0).await;
         }
     }
 
-    // Cleanup
+    // Cleanup: only remove if this socket is still the active sender for device_id
     if let Some(device_id) = current_device_id {
-        state.peers.remove(&device_id);
+        state
+            .peers
+            .remove_if(&device_id, |_, active_tx| active_tx.same_channel(&tx));
         tracing::info!("Device {} disconnected from signaling", device_id);
     }
     send_task.abort();
 }
+
+const MAX_BATCH_ITEMS: usize = 64;
 
 #[async_recursion::async_recursion]
 async fn handle_signaling_message(
@@ -70,6 +74,7 @@ async fn handle_signaling_message(
     content: Content,
     tx: &mpsc::Sender<SignalingMessage>,
     current_device_id: &mut Option<String>,
+    batch_depth: u8,
 ) {
     match content {
         Content::Init(init) => {
@@ -301,9 +306,20 @@ async fn handle_signaling_message(
             }
         }
         Content::Batch(batch) => {
+            if batch_depth >= 1 || batch.messages.len() > MAX_BATCH_ITEMS {
+                let _ = tx
+                    .send(SignalingMessage {
+                        content: Some(Content::ErrorMessage(ErrorMessage {
+                            message: "Batch nesting or size limit exceeded".to_string(),
+                        })),
+                    })
+                    .await;
+                return;
+            }
             for msg in batch.messages {
                 if let Some(content) = msg.content {
-                    handle_signaling_message(state, content, tx, current_device_id).await;
+                    handle_signaling_message(state, content, tx, current_device_id, batch_depth + 1)
+                        .await;
                 }
             }
         }

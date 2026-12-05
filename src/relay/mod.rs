@@ -52,45 +52,37 @@ pub async fn download_share(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse> {
     let s_id = id.clone();
+    let payload = state
+        .db_call(move |db| db.get_and_consume_share(&s_id))
+        .await?
+        .ok_or_else(|| Error::NotFound)?;
+
+    Ok(payload)
+}
+
+pub async fn acknowledge_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse> {
+    let identity_id =
+        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
+            .await?;
+
+    let s_id = id.clone();
     let share = state
         .db_call(move |db| db.get_share(&s_id))
         .await?
         .ok_or_else(|| Error::NotFound)?;
 
-    if share.expires_at.is_some_and(|exp| Utc::now() > exp) {
-        let s_id = id.clone();
-        let _ = state
-            .db_call(move |db| {
-                db.delete_share(&s_id)?;
-                Ok(())
-            })
-            .await;
-        return Err(Error::NotFound);
+    if share.owner_identity_id.as_deref() != Some(identity_id.as_str()) {
+        return Err(Error::Auth(
+            "Not authorized to acknowledge/delete this share".to_string(),
+        ));
     }
 
-    if share.max_views.is_some_and(|max| share.view_count >= max) {
-        let s_id = id.clone();
-        let _ = state
-            .db_call(move |db| {
-                db.delete_share(&s_id)?;
-                Ok(())
-            })
-            .await;
-        return Err(Error::NotFound);
-    }
-
-    let s_id = id.clone();
-    let _ = state
-        .db_call(move |db| db.increment_share_view_count(&s_id))
-        .await;
-
-    Ok(share.payload)
-}
-
-pub async fn acknowledge_share(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<impl IntoResponse> {
     let s_id = id.clone();
     state.db_call(move |db| db.delete_share(&s_id)).await?;
 

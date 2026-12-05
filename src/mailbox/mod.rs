@@ -21,12 +21,24 @@ pub async fn enqueue_message(
             "Mailbox message too large (max 1MB)".to_string(),
         ));
     }
-    let _identity_id =
+    let identity_id =
         crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
             .await?;
 
     let payload =
         MailboxEnqueueRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
+
+    let sender_id = identity_id.clone();
+    let t_id = payload.target_device_id.clone();
+    let authorized = state
+        .db_call(move |db| db.is_identity_authorized_to_message_device(&sender_id, &t_id))
+        .await
+        .unwrap_or(false);
+    if !authorized {
+        return Err(Error::Auth(
+            "Not authorized to enqueue messages for target device".to_string(),
+        ));
+    }
 
     let t_id = payload.target_device_id.clone();
     let data = payload.payload.clone();
@@ -44,11 +56,23 @@ pub async fn get_mailbox(
     uri: Uri,
     Path(device_id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let _identity_id =
+    let identity_id =
         crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
             .await?;
 
-    // TODO: Verify identity_id owns device_id
+    let d_id_check = device_id.clone();
+    let owner_matches = state
+        .db_call(move |db| {
+            Ok(db
+                .get_device_by_id(&d_id_check)?
+                .is_some_and(|d| d.user_id == identity_id))
+        })
+        .await?;
+    if !owner_matches {
+        return Err(Error::Auth(
+            "Not authorized to access this device mailbox".to_string(),
+        ));
+    }
 
     let d_id = device_id.clone();
     let messages = state

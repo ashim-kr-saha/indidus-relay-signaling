@@ -93,9 +93,20 @@ pub async fn list_vault_members(
     uri: Uri,
     Path(vault_id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let _identity_id =
+    let identity_id =
         crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
             .await?;
+
+    let v_id_check = vault_id.clone();
+    let id_check = identity_id.clone();
+    let is_member = state
+        .db_call(move |db| db.is_vault_member(&v_id_check, &id_check))
+        .await?;
+    if !is_member {
+        return Err(Error::Auth(
+            "Not authorized to view members of this vault".to_string(),
+        ));
+    }
 
     let v_id = vault_id.clone();
     let members = state.db_call(move |db| db.get_vault_members(&v_id)).await?;

@@ -97,6 +97,7 @@ impl Db {
                 identity_id_1 TEXT NOT NULL,
                 identity_id_2 TEXT NOT NULL,
                 status TEXT NOT NULL, -- 'pending', 'confirmed', 'blocked'
+                initiator_id TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(identity_id_1, identity_id_2),
                 FOREIGN KEY(identity_id_1) REFERENCES identities(id),
@@ -158,8 +159,9 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_devices_identity ON devices(identity_id);
         ",
         )?;
-        // Backfill node_id column for existing local databases created before v6 proto
+        // Backfill columns for existing local databases
         let _ = conn.execute("ALTER TABLE devices ADD COLUMN node_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE friends ADD COLUMN initiator_id TEXT", []);
 
         info!("Database schema initialized successfully.");
         Ok(())
@@ -366,6 +368,7 @@ impl Db {
             [device_id, identity_id],
         )?;
         self.identity_cache.invalidate_all();
+        self.authorization_cache.invalidate_all();
         Ok(())
     }
 
@@ -383,8 +386,8 @@ impl Db {
             (friend_identity_id, identity_id)
         };
         conn.execute(
-            "INSERT OR IGNORE INTO friends (identity_id_1, identity_id_2, status) VALUES (?1, ?2, 'pending')",
-            [u1, u2],
+            "INSERT OR IGNORE INTO friends (identity_id_1, identity_id_2, status, initiator_id) VALUES (?1, ?2, 'pending', ?3)",
+            [u1, u2, identity_id],
         )?;
         Ok(())
     }
@@ -414,19 +417,23 @@ impl Db {
 
     pub fn confirm_friendship(
         &self,
-        identity_id_1: &str,
-        identity_id_2: &str,
+        friend_identity_id: &str,
+        acceptor_identity_id: &str,
     ) -> anyhow::Result<()> {
         let conn = self.pool.get()?;
-        let (u1, u2) = if identity_id_1 < identity_id_2 {
-            (identity_id_1, identity_id_2)
+        let (u1, u2) = if friend_identity_id < acceptor_identity_id {
+            (friend_identity_id, acceptor_identity_id)
         } else {
-            (identity_id_2, identity_id_1)
+            (acceptor_identity_id, friend_identity_id)
         };
-        conn.execute(
-            "UPDATE friends SET status = 'confirmed' WHERE identity_id_1 = ?1 AND identity_id_2 = ?2",
-            [u1, u2],
+        let updated = conn.execute(
+            "UPDATE friends SET status = 'confirmed' WHERE identity_id_1 = ?1 AND identity_id_2 = ?2 AND status = 'pending' AND (initiator_id IS NULL OR initiator_id != ?3)",
+            [u1, u2, acceptor_identity_id],
         )?;
+        if updated == 0 {
+            return Err(anyhow::anyhow!("No pending incoming friend request to accept"));
+        }
+        self.authorization_cache.invalidate_all();
         Ok(())
     }
 
@@ -441,6 +448,7 @@ impl Db {
             "DELETE FROM friends WHERE identity_id_1 = ?1 AND identity_id_2 = ?2",
             [u1, u2],
         )?;
+        self.authorization_cache.invalidate_all();
         Ok(())
     }
 
@@ -513,6 +521,40 @@ impl Db {
         Ok(authorized)
     }
 
+    pub fn is_identity_authorized_to_message_device(
+        &self,
+        from_identity_id: &str,
+        target_device_id: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.pool.get()?;
+        let target_identity: Option<String> = conn
+            .query_row(
+                "SELECT identity_id FROM devices WHERE id = ?1",
+                [target_device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(target_identity) = target_identity else {
+            return Ok(false);
+        };
+        if from_identity_id == target_identity {
+            return Ok(true);
+        }
+        let (u1, u2) = if from_identity_id < target_identity.as_str() {
+            (from_identity_id, target_identity.as_str())
+        } else {
+            (target_identity.as_str(), from_identity_id)
+        };
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM friends WHERE identity_id_1 = ?1 AND identity_id_2 = ?2",
+                [u1, u2],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(status.as_deref() == Some("confirmed"))
+    }
+
     pub fn block_friend(&self, identity_id: &str, blocked_identity_id: &str) -> anyhow::Result<()> {
         let conn = self.pool.get()?;
         let (u1, u2) = if identity_id < blocked_identity_id {
@@ -521,9 +563,10 @@ impl Db {
             (blocked_identity_id, identity_id)
         };
         conn.execute(
-            "UPDATE friends SET status = 'blocked' WHERE identity_id_1 = ?1 AND identity_id_2 = ?2",
-            [u1, u2],
+            "UPDATE friends SET status = 'blocked', initiator_id = ?3 WHERE identity_id_1 = ?1 AND identity_id_2 = ?2",
+            [u1, u2, identity_id],
         )?;
+        self.authorization_cache.invalidate_all();
         Ok(())
     }
 
@@ -590,6 +633,18 @@ impl Db {
 
     // --- Vault Operations ---
 
+    pub fn is_vault_member(&self, vault_id: &str, identity_id: &str) -> anyhow::Result<bool> {
+        let conn = self.pool.get()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM vault_members WHERE vault_id = ?1 AND identity_id = ?2",
+                [vault_id, identity_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
     pub fn create_vault_invite(
         &self,
         vault_id: &str,
@@ -597,21 +652,47 @@ impl Db {
         invitee_username: &str,
         role: &str,
     ) -> anyhow::Result<String> {
-        let conn = self.pool.get()?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
 
-        // Find invitee identity_id
-        let invitee_identity_id: String = conn.query_row(
+        let member_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM vault_members WHERE vault_id = ?1",
+            [vault_id],
+            |row| row.get(0),
+        )?;
+        if member_count == 0 {
+            tx.execute(
+                "INSERT INTO vault_members (vault_id, identity_id, role) VALUES (?1, ?2, 'owner')",
+                [vault_id, inviter_identity_id],
+            )?;
+        } else {
+            let inviter_role: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM vault_members WHERE vault_id = ?1 AND identity_id = ?2",
+                    [vault_id, inviter_identity_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if !matches!(inviter_role.as_deref(), Some("owner" | "admin")) {
+                return Err(anyhow::anyhow!(
+                    "Only vault owners or admins can invite members"
+                ));
+            }
+        }
+
+        let invitee_identity_id: String = tx.query_row(
             "SELECT id FROM identities WHERE username = ?1",
             [invitee_username],
             |row| row.get(0),
         )?;
 
         let id = uuid::Uuid::new_v4().to_string();
-        conn.execute(
+        tx.execute(
             "INSERT INTO vault_invites (id, vault_id, inviter_identity_id, invitee_identity_id, role, status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
             [&id, vault_id, inviter_identity_id, &invitee_identity_id, role],
         )?;
 
+        tx.commit()?;
         Ok(id)
     }
 
@@ -653,29 +734,33 @@ impl Db {
         identity_id: &str,
         status: &str,
     ) -> anyhow::Result<()> {
-        let conn = self.pool.get()?;
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
 
-        // Update invite status
-        conn.execute(
-            "UPDATE vault_invites SET status = ?1 WHERE id = ?2 AND invitee_identity_id = ?3",
+        let updated = tx.execute(
+            "UPDATE vault_invites SET status = ?1 WHERE id = ?2 AND invitee_identity_id = ?3 AND status = 'pending'",
             [status, invite_id, identity_id],
         )?;
+        if updated == 0 {
+            return Err(anyhow::anyhow!(
+                "Vault invite not found, already processed, or not addressed to caller"
+            ));
+        }
 
         if status == "accepted" {
-            // Get vault details
-            let (vault_id, role): (String, String) = conn.query_row(
-                "SELECT vault_id, role FROM vault_invites WHERE id = ?1",
-                [invite_id],
+            let (vault_id, role): (String, String) = tx.query_row(
+                "SELECT vault_id, role FROM vault_invites WHERE id = ?1 AND invitee_identity_id = ?2",
+                [invite_id, identity_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
 
-            // Add to vault_members
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO vault_members (vault_id, identity_id, role) VALUES (?1, ?2, ?3)",
                 [vault_id, identity_id.to_string(), role],
             )?;
         }
 
+        tx.commit()?;
         Ok(())
     }
 
@@ -785,6 +870,47 @@ impl Db {
         } else {
             Ok(None)
         }
+    }
+
+    /// Atomically fetches a share, enforces expiration and `max_views`, increments `view_count`,
+    /// and deletes the share immediately if expired or once `max_views` is reached.
+    pub fn get_and_consume_share(&self, id: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+        let row: Option<(Vec<u8>, Option<String>, Option<i32>, i32)> = tx
+            .query_row(
+                "SELECT payload, expires_at, max_views, view_count FROM shares WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let Some((payload, expires_at_str, max_views, view_count)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let expired = expires_at_str
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| Utc::now() > dt.with_timezone(&Utc))
+            .unwrap_or(false);
+        if expired || max_views.is_some_and(|max| view_count >= max) {
+            tx.execute("DELETE FROM shares WHERE id = ?1", [id])?;
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let next_views = view_count + 1;
+        if max_views.is_some_and(|max| next_views >= max) {
+            tx.execute("DELETE FROM shares WHERE id = ?1", [id])?;
+        } else {
+            tx.execute(
+                "UPDATE shares SET view_count = ?1 WHERE id = ?2",
+                (next_views, id),
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(payload))
     }
 
     pub fn increment_share_view_count(&self, id: &str) -> anyhow::Result<()> {

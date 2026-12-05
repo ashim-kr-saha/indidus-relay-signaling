@@ -26,6 +26,12 @@ pub async fn get_turn_credentials(
     // TURN REST API implementation (Time-Limited Credentials)
     // See: https://tools.ietf.org/html/draft-uberti-behave-turn-rest-00
 
+    if state.config.turn.secret.trim().is_empty() {
+        return Err(Error::Internal(
+            "TURN shared secret is not configured".to_string(),
+        ));
+    }
+
     let ttl = 3600; // 1 hour
     let timestamp = Utc::now().timestamp() + ttl;
     let username = format!("{}:{}", timestamp, identity_id);
@@ -40,6 +46,6 @@ pub async fn get_turn_credentials(
         username,
         password,
         ttl: ttl as u64,
-        uris: vec![format!("turn:{}", state.config.turn.realm)], // simplified, usually includes port
+        uris: vec![format!("turns:{}", state.config.turn.realm)],
     }))
 }

@@ -212,8 +212,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 post(crate::friends::send_friend_request).get(crate::friends::list_friends),
             )
             .route("/vaults/invite", post(crate::vaults::invite_to_vault))
-            .route("/pairing/initiate", post(crate::pairing::initiate_pairing))
-            .route("/identities/verify-key", post(crate::auth::verify_identity_key));
+            .route("/pairing/initiate", post(crate::pairing::initiate_pairing));
     }
 
     router
