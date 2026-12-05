@@ -78,30 +78,109 @@ impl TestServer {
     }
 
     #[allow(dead_code)]
+    pub fn https_url(&self, path: &str) -> String {
+        format!("https://127.0.0.1:{}{}", self.addr.port(), path)
+    }
+
+    /// Spawn a PQ-TLS/mTLS test server (`X25519MLKEM768` + `ML-DSA-87` CA/client cert).
+    #[allow(dead_code)]
+    pub async fn spawn_with_pq_mtls(client_cn: &str) -> PqMtlsTestHarness {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_87,
+        };
+        let cert_dir = tempfile::TempDir::new().unwrap();
+
+        // 1. Ephemeral ML-DSA-87 Root CA
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "Indidus Test PQ CA");
+        ca_params.distinguished_name = ca_dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_kp = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_cert_pem = ca_cert.pem();
+        let issuer = Issuer::from_ca_cert_pem(&ca_cert_pem, &ca_kp).unwrap();
+
+        // 2. Server Certificate (127.0.0.1 / localhost)
+        let mut srv_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        srv_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_kp = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_kp, &issuer).unwrap();
+
+        let ca_path = cert_dir.path().join("ca.crt");
+        let srv_cert_path = cert_dir.path().join("server.crt");
+        let srv_key_path = cert_dir.path().join("server.key");
+        std::fs::write(&ca_path, ca_cert_pem.as_bytes()).unwrap();
+        std::fs::write(&srv_cert_path, srv_cert.pem().as_bytes()).unwrap();
+        std::fs::write(&srv_key_path, srv_kp.serialize_pem().as_bytes()).unwrap();
+
+        // 3. Client Certificate
+        let mut cli_params = CertificateParams::new(vec![client_cn.to_string()]).unwrap();
+        let mut cli_dn = DistinguishedName::new();
+        cli_dn.push(DnType::CommonName, client_cn);
+        cli_params.distinguished_name = cli_dn;
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_kp = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_kp, &issuer).unwrap();
+        let mut client_identity_pem = cli_cert.pem().into_bytes();
+        client_identity_pem.extend_from_slice(cli_kp.serialize_pem().as_bytes());
+
+        let temp_db = NamedTempFile::new().unwrap();
+        let db_path = temp_db.path().to_str().unwrap().to_string();
+        let mut config = Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 0;
+        config.database.path = db_path;
+        config.auth.registration_difficulty = 10;
+        config.gate.mtls_required = true;
+        config.tls = indidus_relay_signaling::config::TlsConfig {
+            enabled: true,
+            cert_path: Some(srv_cert_path.to_str().unwrap().to_string()),
+            key_path: Some(srv_key_path.to_str().unwrap().to_string()),
+            client_ca_path: Some(ca_path.to_str().unwrap().to_string()),
+            client_crl_path: None,
+        };
+
+        let server = Self::spawn_with_config(config, temp_db).await;
+        PqMtlsTestHarness {
+            server,
+            ca_cert_pem: ca_cert_pem.into_bytes(),
+            client_identity_pem,
+            _cert_dir: cert_dir,
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn ws_url(&self) -> String {
         format!("ws://127.0.0.1:{}/ws", self.addr.port())
     }
 }
 
+#[allow(dead_code)]
+pub struct PqMtlsTestHarness {
+    pub server: TestServer,
+    pub ca_cert_pem: Vec<u8>,
+    pub client_identity_pem: Vec<u8>,
+    _cert_dir: tempfile::TempDir,
+}
+
 pub fn solve_pow(username: &str, difficulty: u32) -> u64 {
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha512};
     let mut nonce: u64 = 0;
     loop {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha512::new();
         hasher.update(username.as_bytes());
         hasher.update(nonce.to_be_bytes());
-        let result = hasher.finalize();
+        let result: [u8; 64] = hasher.finalize().into();
 
-        let mut leading_zeros = 0;
-        for &byte in result.as_slice() {
-            let zeros = byte.leading_zeros();
-            leading_zeros += zeros;
-            if zeros < 8 {
-                break;
-            }
-        }
-
-        if leading_zeros >= difficulty {
+        if crypto::pow::check_difficulty_512(&result, difficulty) {
             return nonce;
         }
         nonce += 1;
@@ -116,16 +195,11 @@ pub fn generate_signature(
     timestamp: u64,
     body: &[u8],
 ) -> String {
-    use ed25519_dalek::{Signer, SigningKey};
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(body);
-    let body_hash = hex::encode(hasher.finalize());
-
+    let body_hash = hex::encode(crypto::hmac::sha512(body));
     let signed_data = format!("{}|{}|{}|{}", method, path, timestamp, body_hash);
 
-    let signing_key = SigningKey::from_bytes(private_key_bytes.try_into().unwrap());
+    let signing_key = crypto::HybridSigningKey::from_seed_slice(private_key_bytes)
+        .expect("Valid 64-byte HybridSigningKey seed required");
     let signature = signing_key.sign(signed_data.as_bytes());
-    hex::encode(signature.to_bytes())
+    hex::encode(signature.as_bytes())
 }

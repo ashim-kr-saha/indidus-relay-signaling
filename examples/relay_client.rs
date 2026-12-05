@@ -1,9 +1,9 @@
-use ed25519_dalek::{Signer, SigningKey};
+use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
 use indidus_relay_proto::signaling::{RegisterIdentityRequest, RegisterIdentityResponse};
 use prost::Message;
 use reqwest::blocking::Client;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A modern, Protobuf-only example showing how to interact with the Indidus Signaling & Relay server.
@@ -18,9 +18,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("🚀 Starting Indidus Protobuf Client Example");
 
-    // 1. Generate Ed25519 Identity
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    // 1. Generate Hybrid Ed25519 + ML-DSA-87 Identity
+    let signing_key = HybridSigningKey::generate();
     let public_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(public_key.as_bytes());
 
@@ -104,13 +103,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn solve_pow(username: &str, difficulty: u32) -> u64 {
     let mut nonce = 0u64;
     loop {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha512::new();
         hasher.update(username.as_bytes());
         hasher.update(nonce.to_be_bytes());
-        let hash = hasher.finalize();
+        let hash: [u8; 64] = hasher.finalize().into();
 
-        let first_64 = u64::from_be_bytes(hash[0..8].try_into().unwrap());
-        if first_64.leading_zeros() >= difficulty {
+        if crypto::pow::check_difficulty_512(&hash, difficulty) {
             return nonce;
         }
         nonce += 1;
@@ -118,17 +116,15 @@ fn solve_pow(username: &str, difficulty: u32) -> u64 {
 }
 
 fn generate_signature(
-    key: &SigningKey,
+    key: &HybridSigningKey,
     method: &str,
     path: &str,
     timestamp: &str,
     body: &[u8],
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(body);
-    let body_hash_hex = hex::encode(hasher.finalize());
+    let body_hash_hex = hex::encode(crypto::hmac::sha512(body));
 
     let signed_data = format!("{}|{}|{}|{}", method, path, timestamp, body_hash_hex);
     let signature = key.sign(signed_data.as_bytes());
-    hex::encode(signature.to_bytes())
+    hex::encode(signature.as_bytes())
 }

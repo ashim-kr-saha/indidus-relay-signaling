@@ -11,7 +11,19 @@ pub struct Config {
     pub relay: RelayConfig,
     #[serde(default)]
     pub gate: GateConfig,
+    #[serde(default)]
+    pub tls: TlsConfig,
     pub rate_limit: RateLimitConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TlsConfig {
+    pub enabled: bool,
+    pub cert_path: Option<String>,
+    pub key_path: Option<String>,
+    pub client_ca_path: Option<String>,
+    #[serde(default)]
+    pub client_crl_path: Option<String>,
 }
 
 impl Default for Config {
@@ -28,7 +40,7 @@ impl Default for Config {
                 registration_difficulty: 16,
             },
             turn: TurnConfig {
-                secret: "turn_secret_change_me".to_string(),
+                secret: std::env::var("SIGNALING_TURN_SECRET").unwrap_or_default(),
                 realm: "indidus".to_string(),
             },
             relay: RelayConfig {
@@ -37,6 +49,7 @@ impl Default for Config {
                 default_ttl: 3600,                // 1 hour
             },
             gate: GateConfig::default(),
+            tls: TlsConfig::default(),
             rate_limit: RateLimitConfig::default(),
         }
     }
@@ -90,24 +103,36 @@ impl Default for RateLimitConfig {
     }
 }
 
-/// Configuration for Gate server mTLS integration.
-/// When `mtls_required` is true, the signaling server expects the reverse proxy
-/// (Caddy) to verify client certificates and forward the result via headers.
-/// When false, PoW-only mode is used (for self-hosters).
+/// Configuration for native Post-Quantum mTLS (`X25519MLKEM768` + `ML-DSA-87`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GateConfig {
-    /// When true, registration requires a valid client certificate
-    /// verified by the reverse proxy (X-Client-Cert-Verified header).
+    /// When true, registration requires a valid `ML-DSA-87` client certificate verified
+    /// natively by `tokio-rustls` `WebPkiClientVerifier` during the TLS handshake.
     pub mtls_required: bool,
+    /// Shared secret authenticating internal Gate -> Signaling requests (`/identities/verify-key`).
+    /// Loaded from `INDIDUS_INTERNAL_API_SECRET` when unset in config.
+    #[serde(default)]
+    pub internal_api_secret: Option<String>,
 }
 
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        if let Some(p) = path {
+        let mut cfg = if let Some(p) = path {
             let content = std::fs::read_to_string(p).map_err(|e| Error::Internal(e.to_string()))?;
-            toml::from_str(&content).map_err(|e| Error::Internal(e.to_string()))
+            toml::from_str(&content).map_err(|e| Error::Internal(e.to_string()))?
         } else {
-            Ok(Self::default())
+            Self::default()
+        };
+        if let Ok(secret) = std::env::var("SIGNALING_TURN_SECRET")
+            && !secret.is_empty()
+        {
+            cfg.turn.secret = secret;
         }
+        if let Ok(internal_secret) = std::env::var("INDIDUS_INTERNAL_API_SECRET")
+            && !internal_secret.is_empty()
+        {
+            cfg.gate.internal_api_secret = Some(internal_secret);
+        }
+        Ok(cfg)
     }
 }

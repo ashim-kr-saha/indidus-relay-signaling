@@ -1,12 +1,9 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use ed25519_dalek::{Signer, SigningKey};
+use crypto::HybridSigningKey;
 use indidus_relay_signaling::auth::validate_request_signature;
-use rand::thread_rng;
-use sha2::{Digest, Sha256};
 
 fn bench_auth_validation(c: &mut Criterion) {
-    let mut rng = thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    let signing_key = HybridSigningKey::generate();
     let public_key = signing_key.verifying_key();
     let pk_bytes = public_key.as_bytes();
 
@@ -16,12 +13,10 @@ fn bench_auth_validation(c: &mut Criterion) {
     let body = vec![0u8; 1024]; // 1KB body
 
     // Pre-calculate signature
-    let mut hasher = Sha256::new();
-    hasher.update(&body);
-    let body_hash = hex::encode(hasher.finalize());
+    let body_hash = hex::encode(crypto::hmac::sha512(&body));
     let signed_data = format!("{}|{}|{}|{}", method, path, timestamp, body_hash);
     let signature = signing_key.sign(signed_data.as_bytes());
-    let sig_hex = hex::encode(signature.to_bytes());
+    let sig_hex = hex::encode(signature.as_bytes());
 
     c.bench_function("validate_request_signature_1kb", |b| {
         b.iter(|| {

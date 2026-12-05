@@ -64,6 +64,7 @@ message DeviceInfo {
     optional string name = 3;
     string last_active = 4;
     uint32 protocol_version = 5;
+    optional string node_id = 6;
 }
 
 message RegisterDeviceRequest {
@@ -71,6 +72,7 @@ message RegisterDeviceRequest {
     string public_key = 2;
     optional string name = 3;
     uint32 protocol_version = 4;
+    optional string node_id = 5;
 }
 
 message RegisterDeviceResponse {

@@ -14,17 +14,41 @@ use std::sync::Arc;
 use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 use tower_http::trace::TraceLayer;
 
+#[derive(Clone, Debug)]
+pub struct VerifiedClientCertInfo {
+    pub common_name: Option<String>,
+    pub fingerprint_sha512: String,
+    pub serial_hex: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TlsVerifiedClientCert(pub Option<VerifiedClientCertInfo>);
+
 pub struct AppState {
     pub config: Config,
     pub db: Db,
     pub peers: DashMap<String, mpsc::Sender<indidus_relay_proto::signaling::SignalingMessage>>,
     pub pairing_sessions: mini_moka::sync::Cache<String, (Vec<u8>, Option<Vec<u8>>)>,
+    /// Bounded TTL replay cache preventing request & WS_INIT signature replay within the ±60s window.
+    pub replay_cache: mini_moka::sync::Cache<String, ()>,
+    pub replay_lock: std::sync::Mutex<()>,
     pub prometheus_handle: PrometheusHandle,
     /// Limits concurrent cryptographic handshakes to prevent CPU saturation (Thundering Herd)
     pub handshake_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
+    /// Records `replay_key` atomically; returns `false` if already seen within the TTL window.
+    pub fn record_replay_token(&self, replay_key: &str) -> bool {
+        let key = replay_key.to_string();
+        let _guard = self.replay_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.replay_cache.contains_key(&key) {
+            return false;
+        }
+        self.replay_cache.insert(key, ());
+        true
+    }
+
     pub fn new(config: Config) -> anyhow::Result<Self> {
         let db = Db::open(&config.database.path)?;
         let prometheus_handle = match PrometheusBuilder::new().install_recorder() {
@@ -37,6 +61,11 @@ impl AppState {
             .time_to_live(std::time::Duration::from_secs(300)) // 5 minute TTL
             .build();
 
+        let replay_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(std::time::Duration::from_secs(125)) // > +/-60s drift window
+            .build();
+
         // Limit concurrent handshakes to 100 on 1 core, or 200 per CPU core on larger servers
         let max_concurrent_handshakes = 200; // Hard limit for safety on small instances
         let handshake_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent_handshakes));
@@ -46,6 +75,8 @@ impl AppState {
             db,
             peers: DashMap::new(),
             pairing_sessions,
+            replay_cache,
+            replay_lock: std::sync::Mutex::new(()),
             prometheus_handle,
             handshake_semaphore,
         })
@@ -128,6 +159,11 @@ pub fn create_app(state: Arc<AppState>) -> Router {
 
         router = router
             .route(
+                "/identities/verify-key",
+                post(crate::auth::verify_identity_key)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
                 "/register",
                 post(crate::auth::register_identity)
                     .layer(GovernorLayer::new(governor_config.clone())),
@@ -161,6 +197,10 @@ pub fn create_app(state: Arc<AppState>) -> Router {
             );
     } else {
         router = router
+            .route(
+                "/identities/verify-key",
+                post(crate::auth::verify_identity_key),
+            )
             .route("/register", post(crate::auth::register_identity))
             .route(
                 "/devices",
@@ -172,13 +212,113 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 post(crate::friends::send_friend_request).get(crate::friends::list_friends),
             )
             .route("/vaults/invite", post(crate::vaults::invite_to_vault))
-            .route("/pairing/initiate", post(crate::pairing::initiate_pairing));
+            .route("/pairing/initiate", post(crate::pairing::initiate_pairing))
+            .route("/identities/verify-key", post(crate::auth::verify_identity_key));
     }
 
     router
+        .layer(axum::middleware::from_fn(
+            |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.extensions().get::<TlsVerifiedClientCert>().is_none() {
+                    req.extensions_mut()
+                        .insert(TlsVerifiedClientCert::default());
+                }
+                next.run(req).await
+            },
+        ))
         .layer(TraceLayer::new_for_http())
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)) // 10MB global limit
         .with_state(state)
+}
+
+pub fn build_tls_acceptor(config: &crate::config::TlsConfig) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+    let mut base_provider = rustls::crypto::aws_lc_rs::default_provider();
+    base_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let provider = Arc::new(base_provider);
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let cert_path = config
+        .cert_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("tls.cert_path is required when tls.enabled = true"))?;
+    let key_path = config
+        .key_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("tls.key_path is required when tls.enabled = true"))?;
+
+    let mut cert_reader = std::io::BufReader::new(std::fs::File::open(cert_path)?);
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut key_reader = std::io::BufReader::new(std::fs::File::open(key_path)?);
+    let key = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| anyhow::anyhow!("No private key found in {}", key_path))?;
+
+    let client_auth = if let Some(client_ca_path) = &config.client_ca_path {
+        let mut ca_reader = std::io::BufReader::new(std::fs::File::open(client_ca_path)?);
+        let ca_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut ca_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in ca_certs {
+            roots.add(cert)?;
+        }
+        let mut verifier_builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        );
+        if let Some(crl_path) = &config.client_crl_path {
+            let mut crl_reader = std::io::BufReader::new(std::fs::File::open(crl_path)?);
+            let crls: Vec<rustls_pki_types::CertificateRevocationListDer<'static>> =
+                rustls_pemfile::crls(&mut crl_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+            if !crls.is_empty() {
+                verifier_builder = verifier_builder.with_crls(crls);
+            }
+        }
+        verifier_builder.allow_unauthenticated().build()?
+    } else {
+        rustls::server::WebPkiClientVerifier::no_client_auth()
+    };
+
+    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(client_auth)
+        .with_single_cert(certs, key)?;
+    // Signaling exposes HTTP/1.1 WebSocket Upgrade (/ws), so keep ALPN strictly on http/1.1
+    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server_config)))
+}
+
+fn extract_verified_client_cert(conn: &rustls::ServerConnection) -> TlsVerifiedClientCert {
+    const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
+    let Some(certs) = conn.peer_certificates() else {
+        return TlsVerifiedClientCert(None);
+    };
+    let Some(leaf) = certs.first() else {
+        return TlsVerifiedClientCert(None);
+    };
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
+        tracing::warn!("Rejected client certificate that failed X.509 parsing");
+        return TlsVerifiedClientCert(None);
+    };
+    if parsed.signature_algorithm.algorithm.to_id_string() != ML_DSA_87_OID {
+        tracing::warn!(
+            sig_oid = %parsed.signature_algorithm.algorithm.to_id_string(),
+            "Rejected non-ML-DSA-87 client certificate"
+        );
+        return TlsVerifiedClientCert(None);
+    }
+    let fingerprint_sha512 = hex::encode(crypto::hmac::sha512(leaf.as_ref()));
+    let common_name = parsed
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|attr| attr.as_str().ok())
+        .map(ToString::to_string);
+    let serial_hex = hex::encode(parsed.raw_serial());
+    TlsVerifiedClientCert(Some(VerifiedClientCertInfo {
+        common_name,
+        fingerprint_sha512,
+        serial_hex,
+    }))
 }
 
 pub async fn run(config: Config) -> anyhow::Result<()> {
@@ -191,6 +331,8 @@ pub async fn run_with_listener(
     config: Config,
     listener: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
+    let tls_enabled = config.tls.enabled;
+    let tls_cfg = config.tls.clone();
     let state = Arc::new(AppState::new(config)?);
     let app = create_app(Arc::clone(&state));
 
@@ -206,12 +348,70 @@ pub async fn run_with_listener(
         }
     });
 
-    tracing::info!("Starting server on {}", listener.local_addr()?);
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    if tls_enabled {
+        let acceptor = build_tls_acceptor(&tls_cfg)?;
+        tracing::info!(
+            "Starting PQ-TLS/mTLS server (X25519MLKEM768 + ML-DSA-87) on {}",
+            listener.local_addr()?
+        );
+        loop {
+            let (tcp_stream, remote_addr) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::warn!("Signaling TLS listener accept error: {}", e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let acceptor = acceptor.clone();
+            let app_clone = app.clone();
+            tokio::spawn(async move {
+                let tls_stream = match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    acceptor.accept(tcp_stream),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        tracing::debug!("Signaling TLS handshake failed: {}", e);
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("Signaling TLS handshake timed out");
+                        return;
+                    }
+                };
+                let client_cert = {
+                    let (_, server_conn) = tls_stream.get_ref();
+                    extract_verified_client_cert(server_conn)
+                };
+                let conn_app = app_clone
+                    .layer(axum::Extension(client_cert))
+                    .layer(axum::Extension(axum::extract::ConnectInfo(remote_addr)));
+                let service = hyper_util::service::TowerToHyperService::new(conn_app);
+                let builder = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                );
+                if let Err(e) = builder
+                    .serve_connection_with_upgrades(
+                        hyper_util::rt::TokioIo::new(tls_stream),
+                        service,
+                    )
+                    .await
+                {
+                    tracing::debug!("Signaling HTTPS connection ended: {}", e);
+                }
+            });
+        }
+    } else {
+        tracing::info!("Starting server on {} (TLS disabled)", listener.local_addr()?);
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+    }
 
     Ok(())
 }

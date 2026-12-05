@@ -1,6 +1,6 @@
 mod common;
 use common::{TestServer, generate_signature, solve_pow};
-use ed25519_dalek::SigningKey;
+use crypto::HybridSigningKey;
 use indidus_relay_proto::signaling::{FriendRequest, FriendsList, RegisterIdentityRequest};
 use prost::Message;
 use reqwest::{Client, StatusCode};
@@ -11,9 +11,8 @@ async fn register_user(
     url: &str,
     username: &str,
     difficulty: u32,
-) -> (String, SigningKey) {
-    let mut rng = rand::thread_rng();
-    let sk = SigningKey::generate(&mut rng);
+) -> (String, HybridSigningKey) {
+    let sk = HybridSigningKey::generate();
     let pk_hex = hex::encode(sk.verifying_key().as_bytes());
     let pow = solve_pow(username, difficulty);
 
@@ -70,7 +69,7 @@ async fn test_friend_request_lifecycle() {
     let mut fbuf = Vec::new();
     freq.encode(&mut fbuf).unwrap();
 
-    let signature = generate_signature(&alice_key.to_bytes(), "POST", "/friends", timestamp, &fbuf);
+    let signature = generate_signature(&*alice_key.to_seed_bytes(), "POST", "/friends", timestamp, &fbuf);
 
     let resp = client
         .post(server.url("/friends"))
@@ -91,7 +90,7 @@ async fn test_friend_request_lifecycle() {
         .unwrap()
         .as_secs();
     let path = "/friends/accept/alice";
-    let signature = generate_signature(&bob_key.to_bytes(), "POST", path, timestamp, &[]);
+    let signature = generate_signature(&*bob_key.to_seed_bytes(), "POST", path, timestamp, &[]);
 
     let resp = client
         .post(server.url(path))
@@ -109,7 +108,7 @@ async fn test_friend_request_lifecycle() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&alice_key.to_bytes(), "GET", "/friends", timestamp, &[]);
+    let signature = generate_signature(&*alice_key.to_seed_bytes(), "GET", "/friends", timestamp, &[]);
 
     let resp = client
         .get(server.url("/friends"))
@@ -138,7 +137,7 @@ async fn test_friend_request_lifecycle() {
         .unwrap()
         .as_secs();
     let path = "/friends/bob";
-    let signature = generate_signature(&alice_key.to_bytes(), "DELETE", path, timestamp, &[]);
+    let signature = generate_signature(&*alice_key.to_seed_bytes(), "DELETE", path, timestamp, &[]);
 
     let resp = client
         .delete(server.url(path))
@@ -156,7 +155,7 @@ async fn test_friend_request_lifecycle() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&alice_key.to_bytes(), "GET", "/friends", timestamp, &[]);
+    let signature = generate_signature(&*alice_key.to_seed_bytes(), "GET", "/friends", timestamp, &[]);
     let resp = client
         .get(server.url("/friends"))
         .header("X-Identity", "alice")

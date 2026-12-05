@@ -1,6 +1,6 @@
 mod common;
 use common::{TestServer, generate_signature, solve_pow};
-use ed25519_dalek::SigningKey;
+use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
 use indidus_relay_proto::signaling::{ErrorResponse, RegisterIdentityRequest};
 use prost::Message;
@@ -14,8 +14,7 @@ async fn test_invalid_pow_rejection() {
     let username = "bad_pow_user";
 
     // 1. Generate Key
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    let signing_key = HybridSigningKey::generate();
     let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
     // Send a wrong nonce (0 is unlikely to work for difficulty 2)
@@ -48,8 +47,7 @@ async fn test_expired_share_retrieval() {
 
     // 1. Register to get identity
     let username = "alice";
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    let signing_key = HybridSigningKey::generate();
     let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
     let pow_nonce = solve_pow(username, server.config.auth.registration_difficulty);
@@ -78,7 +76,7 @@ async fn test_expired_share_retrieval() {
         .unwrap()
         .as_secs();
     let signature = generate_signature(
-        &signing_key.to_bytes(),
+        &*signing_key.to_seed_bytes(),
         "POST",
         "/shares",
         timestamp,

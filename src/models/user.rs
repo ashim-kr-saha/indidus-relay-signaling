@@ -35,6 +35,7 @@ pub struct DeviceResponse {
     pub name: Option<String>,
     pub last_active: String,
     pub protocol_version: u32,
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

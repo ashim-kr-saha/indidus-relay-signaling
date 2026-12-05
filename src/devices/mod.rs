@@ -32,11 +32,27 @@ pub async fn register_device(
     let pk_bytes = hex::decode(&payload.public_key)
         .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
 
+    crypto::HybridVerifyingKey::from_bytes(&pk_bytes).map_err(|e| {
+        Error::BadRequest(format!(
+            "Invalid hybrid Ed25519+ML-DSA-87 device public key: {}",
+            e
+        ))
+    })?;
+
+    if payload.protocol_version < 2 {
+        return Err(Error::BadRequest(
+            "Protocol version >= 2 required for PQC devices".to_string(),
+        ));
+    }
+
     let id = identity_id.clone();
     let name = payload.name.clone();
     let version = payload.protocol_version;
+    let node_id = payload.node_id.clone();
     let device_id = state
-        .db_call(move |db| db.create_device(&id, &pk_bytes, name.as_deref(), version))
+        .db_call(move |db| {
+            db.create_device(&id, &pk_bytes, name.as_deref(), version, node_id.as_deref())
+        })
         .await?;
 
     let response = RegisterDeviceResponse { id: device_id };
@@ -66,6 +82,7 @@ pub async fn list_devices(
             name: d.name,
             last_active: d.last_active,
             protocol_version: d.protocol_version,
+            node_id: d.node_id,
         })
         .collect();
 

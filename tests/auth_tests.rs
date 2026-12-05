@@ -1,6 +1,6 @@
 mod common;
 use common::{TestServer, generate_signature, solve_pow};
-use ed25519_dalek::SigningKey;
+use crypto::HybridSigningKey;
 use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use prost::Message;
 use reqwest::{Client, StatusCode};
@@ -13,8 +13,7 @@ async fn test_registration_and_device_management() {
     let username = "alice";
 
     // 1. Generate Key
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    let signing_key = HybridSigningKey::generate();
     let public_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(public_key.as_bytes());
 
@@ -45,7 +44,7 @@ async fn test_registration_and_device_management() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&signing_key.to_bytes(), "GET", "/devices", timestamp, &[]);
+    let signature = generate_signature(&*signing_key.to_seed_bytes(), "GET", "/devices", timestamp, &[]);
 
     let resp = client
         .get(server.url("/devices"))
@@ -65,8 +64,7 @@ async fn test_bad_pow_rejection() {
     let server = TestServer::spawn().await;
     let client = Client::new();
 
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    let signing_key = HybridSigningKey::generate();
     let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
     let req = RegisterIdentityRequest {

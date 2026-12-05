@@ -1,10 +1,10 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use rayon::iter::IntoParallelIterator;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 
 fn solve_pow(username: &str, difficulty: u32) -> u64 {
-    let base_hasher = Sha256::new().chain_update(username.as_bytes());
+    let base_hasher = Sha512::new().chain_update(username.as_bytes());
 
     (0..u64::MAX)
         .into_par_iter()
@@ -23,7 +23,7 @@ fn solve_pow(username: &str, difficulty: u32) -> u64 {
 }
 
 fn solve_pow_single(username: &str, difficulty: u32) -> u64 {
-    let base_hasher = Sha256::new().chain_update(username.as_bytes());
+    let base_hasher = Sha512::new().chain_update(username.as_bytes());
     let mut nonce = 0u64;
 
     loop {

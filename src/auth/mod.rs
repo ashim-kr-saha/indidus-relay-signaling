@@ -1,36 +1,41 @@
-use crate::{Error, Result, proto::Protobuf, server::AppState};
+use crate::{
+    Error, Result,
+    proto::Protobuf,
+    server::{AppState, TlsVerifiedClientCert},
+};
 use axum::{
+    Extension, Json,
     extract::State,
     http::{HeaderMap, Method, StatusCode, Uri},
     response::IntoResponse,
 };
 use chrono::Utc;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use indidus_relay_proto::signaling::{RegisterIdentityRequest, RegisterIdentityResponse};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 use std::sync::Arc;
 
 pub async fn register_identity(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    _headers: HeaderMap,
     _method: Method,
     _uri: Uri,
     Protobuf(payload): Protobuf<RegisterIdentityRequest>,
 ) -> Result<impl IntoResponse> {
-    // 0. Verify mTLS client certificate (if Gate integration is enabled)
+    // 0. Verify native TLS mTLS client certificate (ML-DSA-87 via WebPkiClientVerifier).
+    // Spoofable proxy headers (such as X-Client-Cert-Verified) are intentionally never trusted.
     if state.config.gate.mtls_required {
-        let verified = headers
-            .get("X-Client-Cert-Verified")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("false");
-        if verified != "true" {
+        let verified = client_cert.0.ok_or_else(|| {
+            Error::Auth("Valid ML-DSA-87 client certificate required for registration".to_string())
+        })?;
+        if verified.common_name.as_deref() != Some(payload.username.as_str()) {
             return Err(Error::Auth(
-                "Valid client certificate required for registration".to_string(),
+                "mTLS certificate subject does not match registered username".to_string(),
             ));
         }
     }
 
-    // 1. Verify Proof-of-Work (skipped if difficulty is 0)
+    // 1. Verify Proof-of-Work (SHA-512, skipped if difficulty is 0)
     if state.config.auth.registration_difficulty > 0 {
         verify_pow(
             &payload.username,
@@ -39,13 +44,16 @@ pub async fn register_identity(
         )?;
     }
 
-    // 2. Decode Public Key
+    // 2. Decode and validate Hybrid `Ed25519 + ML-DSA-87` Verifying Key (2,625 bytes)
     let public_key_bytes = hex::decode(&payload.root_public_key)
         .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
 
-    if public_key_bytes.len() != 32 {
-        return Err(Error::BadRequest("Public key must be 32 bytes".to_string()));
-    }
+    crypto::HybridVerifyingKey::from_bytes(&public_key_bytes).map_err(|e| {
+        Error::BadRequest(format!(
+            "Invalid hybrid Ed25519+ML-DSA-87 root public key: {}",
+            e
+        ))
+    })?;
 
     let username = payload.username.clone();
     let pk = public_key_bytes.clone();
@@ -57,9 +65,63 @@ pub async fn register_identity(
     Ok((StatusCode::CREATED, Protobuf(response)))
 }
 
-/// Validates a request signature.
+#[derive(serde::Deserialize)]
+pub struct VerifyKeyRequest {
+    pub username: String,
+    pub public_key: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct VerifyKeyResponse {
+    pub verified: bool,
+}
+
+/// Verifies whether `public_key` matches the stored root identity public key for `username`.
 ///
-/// Payload string to sign: METHOD|PATH|TIMESTAMP|BODY_HASH
+/// Used by `indidus-gate` during `/ca/recover`. Requires `X-Internal-Secret` when configured
+/// (or always when TLS is enabled), and otherwise restricts unconfigured access to local loopback.
+pub async fn verify_identity_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    Json(req): Json<VerifyKeyRequest>,
+) -> Result<Json<VerifyKeyResponse>> {
+    if let Some(expected_secret) = state.config.gate.internal_api_secret.as_deref() {
+        let provided = headers
+            .get("X-Internal-Secret")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !crypto::constant_time_eq(provided.as_bytes(), expected_secret.as_bytes()) {
+            return Err(Error::Auth("Invalid or missing internal API secret".to_string()));
+        }
+    } else if state.config.tls.enabled
+        || !remote.is_some_and(|Extension(axum::extract::ConnectInfo(addr))| addr.ip().is_loopback())
+    {
+        return Err(Error::Auth(
+            "Internal API secret is required for /identities/verify-key".to_string(),
+        ));
+    }
+
+    let pk_bytes = hex::decode(&req.public_key)
+        .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
+    crypto::HybridVerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|e| Error::BadRequest(format!("Invalid hybrid public key: {}", e)))?;
+
+    let username = req.username.clone();
+    let stored = state
+        .db_call(move |db| db.get_identity_by_username(&username))
+        .await?;
+
+    let verified = stored
+        .map(|(_, root_pk)| crypto::constant_time_eq(&root_pk, &pk_bytes))
+        .unwrap_or(false);
+
+    Ok(Json(VerifyKeyResponse { verified }))
+}
+
+/// Validates a request signature using `SHA-512` body digest and Hybrid `Ed25519 + ML-DSA-87`.
+///
+/// Payload string to sign: `METHOD|PATH|TIMESTAMP|SHA512_BODY_HASH`
 pub fn validate_request_signature(
     public_key_bytes: &[u8],
     method: &str,
@@ -68,37 +130,26 @@ pub fn validate_request_signature(
     body: &[u8],
     signature_hex: &str,
 ) -> Result<()> {
-    // 1. Check timestamp drift (+/- 60 seconds)
+    // 1. Check timestamp drift (+/- 60 seconds) without i64 subtraction overflow
     let req_time = timestamp
         .parse::<i64>()
         .map_err(|_| Error::Auth("Invalid timestamp".to_string()))?;
     let now = Utc::now().timestamp();
-    if (now - req_time).abs() > 60 {
+    if (i128::from(now) - i128::from(req_time)).abs() > 60 {
         return Err(Error::Auth("Request expired".to_string()));
     }
 
-    // 2. Parse Public Key and Signature
-    let public_key = VerifyingKey::from_bytes(
-        public_key_bytes
-            .try_into()
-            .map_err(|_| Error::Internal("Invalid key length".to_string()))?,
-    )
-    .map_err(|e| Error::Auth(format!("Invalid public key: {}", e)))?;
+    // 2. Parse Hybrid Public Key and Signature
+    let public_key = crypto::HybridVerifyingKey::from_bytes(public_key_bytes)
+        .map_err(|e| Error::Auth(format!("Invalid hybrid public key: {}", e)))?;
 
     let signature_bytes =
         hex::decode(signature_hex).map_err(|_| Error::Auth("Invalid signature hex".to_string()))?;
-    let signature = Signature::from_bytes(
-        signature_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Auth("Invalid signature length".to_string()))?,
-    );
+    let signature = crypto::HybridSignature::from_bytes(&signature_bytes)
+        .map_err(|e| Error::Auth(format!("Invalid hybrid signature: {}", e)))?;
 
-    // 3. Reconstruct signed data (METHOD|PATH|TIMESTAMP|BODY_HASH)
-    let mut hasher = Sha256::new();
-    hasher.update(body);
-    let body_hash_bytes = hasher.finalize();
-    let body_hash_hex = hex::encode(body_hash_bytes);
+    // 3. Reconstruct signed data (METHOD|PATH|TIMESTAMP|SHA512_BODY_HASH)
+    let body_hash_hex = hex::encode(crypto::hmac::sha512(body));
 
     let mut signed_data = String::with_capacity(
         method.len() + path.len() + timestamp.len() + body_hash_hex.len() + 4,
@@ -111,7 +162,7 @@ pub fn validate_request_signature(
     signed_data.push('|');
     signed_data.push_str(&body_hash_hex);
 
-    // 4. Verify
+    // 4. Verify Hybrid `Ed25519 + ML-DSA-87` signature
     public_key
         .verify(signed_data.as_bytes(), &signature)
         .map_err(|_| Error::Auth("Signature verification failed".to_string()))?;
@@ -155,6 +206,25 @@ pub async fn authenticate_identity(
     // 1. Verify signature
     validate_request_signature(&device_pk_bytes, method, path, timestamp, body, signature)?;
 
+    // 1b. Canonical replay protection on state-mutating requests (decoded signature bytes + context)
+    if !matches!(method, "GET" | "HEAD") {
+        let sig_bytes = hex::decode(signature)
+            .map_err(|_| Error::Auth("Invalid signature hex".to_string()))?;
+        let mut replay_hasher = Sha512::new();
+        replay_hasher.update(b"http-auth:");
+        replay_hasher.update(method.as_bytes());
+        replay_hasher.update(b"|");
+        replay_hasher.update(path.as_bytes());
+        replay_hasher.update(b"|");
+        replay_hasher.update(identity_id.as_bytes());
+        replay_hasher.update(b"|");
+        replay_hasher.update(&sig_bytes);
+        let replay_key = hex::encode(replay_hasher.finalize());
+        if !state.record_replay_token(&replay_key) {
+            return Err(Error::Auth("Replayed request signature rejected".to_string()));
+        }
+    }
+
     // 2. Check if device key belongs to identity
     let pk = device_pk_bytes.clone();
     let info = state
@@ -170,52 +240,24 @@ pub async fn authenticate_identity(
 }
 
 fn verify_pow(username: &str, nonce: u64, difficulty: u32) -> Result<()> {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha512::new();
     hasher.update(username.as_bytes());
     hasher.update(nonce.to_be_bytes());
-    let result = hasher.finalize();
+    let result: [u8; 64] = hasher.finalize().into();
 
-    if !check_difficulty_fast(&result, difficulty) {
+    if !crypto::pow::check_difficulty_512(&result, difficulty) {
         return Err(Error::BadRequest("Insufficient Proof-of-Work".to_string()));
     }
 
     Ok(())
 }
 
-#[inline(always)]
-fn check_difficulty_fast(hash: &[u8], difficulty: u32) -> bool {
-    let first_64 = u64::from_be_bytes(hash[0..8].try_into().unwrap());
-
-    if difficulty <= 64 {
-        return first_64.leading_zeros() >= difficulty;
-    }
-
-    if first_64 != 0 {
-        return false;
-    }
-
-    let full_bytes = (difficulty / 8) as usize;
-    let remaining_bits = difficulty % 8;
-
-    for &byte in &hash[8..full_bytes] {
-        if byte != 0 {
-            return false;
-        }
-    }
-
-    if remaining_bits > 0 && (hash[full_bytes] >> (8 - remaining_bits)) != 0 {
-        return false;
-    }
-
-    true
-}
-
 pub fn verify_signature(message: &str, public_key_bytes: &[u8], signature_bytes: &[u8]) -> bool {
-    let public_key =
-        match VerifyingKey::from_bytes(public_key_bytes.try_into().unwrap_or(&[0u8; 32])) {
-            Ok(k) => k,
-            Err(_) => return false,
-        };
-    let signature = Signature::from_bytes(signature_bytes.try_into().unwrap_or(&[0u8; 64]));
+    let Ok(public_key) = crypto::HybridVerifyingKey::from_bytes(public_key_bytes) else {
+        return false;
+    };
+    let Ok(signature) = crypto::HybridSignature::from_bytes(signature_bytes) else {
+        return false;
+    };
     public_key.verify(message.as_bytes(), &signature).is_ok()
 }

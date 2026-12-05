@@ -1,6 +1,6 @@
 mod common;
 use common::{TestServer, generate_signature, solve_pow};
-use ed25519_dalek::SigningKey;
+use crypto::HybridSigningKey;
 use futures::{SinkExt, StreamExt};
 use indidus_relay_proto::signaling::{
     DeviceListResponse, Init, RegisterIdentityRequest, RegisterIdentityResponse, SignalingMessage,
@@ -17,7 +17,7 @@ async fn test_mailbox_and_signaling() {
     let client = Client::new();
 
     // 1. Setup Alice
-    let alice_key = SigningKey::generate(&mut rand::thread_rng());
+    let alice_key = HybridSigningKey::generate();
     let alice_pk_hex = hex::encode(alice_key.verifying_key().as_bytes());
     let alice_pow = solve_pow("alice", server.config.auth.registration_difficulty);
 
@@ -40,7 +40,7 @@ async fn test_mailbox_and_signaling() {
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     // 2. Setup Bob
-    let bob_key = SigningKey::generate(&mut rand::thread_rng());
+    let bob_key = HybridSigningKey::generate();
     let bob_pk_hex = hex::encode(bob_key.verifying_key().as_bytes());
     let bob_pow = solve_pow("bob", server.config.auth.registration_difficulty);
 
@@ -71,7 +71,7 @@ async fn test_mailbox_and_signaling() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&bob_key.to_bytes(), "GET", "/devices", timestamp, &[]);
+    let signature = generate_signature(&*bob_key.to_seed_bytes(), "GET", "/devices", timestamp, &[]);
     let resp = client
         .get(server.url("/devices"))
         .header("X-Identity", "bob")
@@ -96,18 +96,17 @@ async fn test_mailbox_and_signaling() {
         .unwrap()
         .as_secs();
 
-    use ed25519_dalek::Signer;
     let msg_to_sign = format!(
         "WS_INIT:{}:{}:{}",
         bob_device_id, bob_identity_id, timestamp
     );
     let signature = bob_key.sign(msg_to_sign.as_bytes());
-    let sig_hex = hex::encode(signature.to_bytes());
+    let sig_hex = hex::encode(signature.as_bytes());
 
     let init_msg = SignalingMessage {
         content: Some(Content::Init(Init {
-            identity_id: bob_identity_id,
-            device_id: bob_device_id,
+            identity_id: bob_identity_id.clone(),
+            device_id: bob_device_id.clone(),
             timestamp,
             signature: sig_hex,
         })),
@@ -133,5 +132,77 @@ async fn test_mailbox_and_signaling() {
             }
         }
         _ => panic!("Expected Binary message, got {:?}", msg),
+    }
+
+    // 4. Stale (>60s) WS_INIT timestamp and replayed WS_INIT signature must both be rejected
+    let stale_ts = timestamp.saturating_sub(120);
+    let id_hash_hex = hex::encode(crypto::hmac::sha512(bob_identity_id.as_bytes()));
+    let ffi_msg_stale = format!("WS_INIT|{}|{}|{}", bob_device_id, stale_ts, id_hash_hex);
+    let stale_sig = hex::encode(bob_key.sign(ffi_msg_stale.as_bytes()).as_bytes());
+    let (mut ws_stale, _) = connect_async(server.ws_url()).await.unwrap();
+    let mut stale_buf = Vec::new();
+    SignalingMessage {
+        content: Some(Content::Init(Init {
+            identity_id: bob_identity_id.clone(),
+            device_id: bob_device_id.clone(),
+            timestamp: stale_ts,
+            signature: stale_sig,
+        })),
+    }
+    .encode(&mut stale_buf)
+    .unwrap();
+    ws_stale.send(Message::Binary(stale_buf.into())).await.unwrap();
+    let stale_resp = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws_stale.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if let Message::Binary(bin) = stale_resp {
+        let res = SignalingMessage::decode(&bin[..]).unwrap();
+        assert!(matches!(res.content, Some(Content::ErrorMessage(_))));
+    } else {
+        panic!("Expected ErrorMessage for stale WS_INIT");
+    }
+
+    // FFI canonical format WS_INIT|{device_id}|{ts}|{sha512(identity_id)} succeeds once and fails replay
+    let ffi_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let ffi_msg = format!("WS_INIT|{}|{}|{}", bob_device_id, ffi_ts, id_hash_hex);
+    let ffi_sig = hex::encode(bob_key.sign(ffi_msg.as_bytes()).as_bytes());
+    let mut ffi_buf = Vec::new();
+    SignalingMessage {
+        content: Some(Content::Init(Init {
+            identity_id: bob_identity_id.clone(),
+            device_id: bob_device_id.clone(),
+            timestamp: ffi_ts,
+            signature: ffi_sig,
+        })),
+    }
+    .encode(&mut ffi_buf)
+    .unwrap();
+
+    let (mut ws_ffi, _) = connect_async(server.ws_url()).await.unwrap();
+    ws_ffi.send(Message::Binary(ffi_buf.clone().into())).await.unwrap();
+    let ok_msg = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws_ffi.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if let Message::Binary(bin) = ok_msg {
+        let res = SignalingMessage::decode(&bin[..]).unwrap();
+        assert!(matches!(res.content, Some(Content::InitSuccess(_))));
+    }
+
+    let (mut ws_replay, _) = connect_async(server.ws_url()).await.unwrap();
+    ws_replay.send(Message::Binary(ffi_buf.into())).await.unwrap();
+    let replay_msg = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws_replay.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    if let Message::Binary(bin) = replay_msg {
+        let res = SignalingMessage::decode(&bin[..]).unwrap();
+        assert!(matches!(res.content, Some(Content::ErrorMessage(_))));
+    } else {
+        panic!("Expected ErrorMessage on WS_INIT replay");
     }
 }

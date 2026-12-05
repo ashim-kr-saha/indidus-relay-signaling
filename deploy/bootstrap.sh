@@ -149,6 +149,17 @@ default_ttl = 3600
 [gate]
 mtls_required = ${MTLS_ENABLED}
 EOF
+if [[ "$MTLS_ENABLED" == "true" ]]; then
+  cat >> "$INSTALL_DIR/config.toml" <<EOF
+
+# Native PQ-TLS/mTLS termination (X25519MLKEM768 + ML-DSA-87 client certs)
+[tls]
+enabled = true
+cert_path = "${INSTALL_DIR}/certs/server.crt"
+key_path = "${INSTALL_DIR}/certs/server.key"
+client_ca_path = "/etc/indidus-gate/ca-cert.pem"
+EOF
+fi
 chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/config.toml"
 chmod 640 "$INSTALL_DIR/config.toml"
 
@@ -167,26 +178,7 @@ if [[ -n "$RELAY_DOMAIN" ]]; then
     chmod 644 /etc/indidus-gate/ca-cert.pem
 
     cat > /etc/caddy/Caddyfile <<EOF
-# API — mTLS required (all authenticated endpoints)
-api.${RELAY_DOMAIN} {
-    tls {
-        client_auth {
-            mode require_and_verify
-            trusted_ca_cert_file /etc/indidus-gate/ca-cert.pem
-        }
-    }
-
-    reverse_proxy 127.0.0.1:${RELAY_PORT} {
-        header_up X-Client-Cert-Verified true
-    }
-
-    encode gzip
-    log {
-        output stderr
-        format json
-    }
-}
-
+# API PQ-TLS/mTLS is terminated natively by indidus-relay-signaling (tokio-rustls aws-lc-rs)
 # Viewer — public access (no client cert needed)
 view.${RELAY_DOMAIN} {
     # Share download (encrypted blob — public by design)
@@ -206,7 +198,7 @@ view.${RELAY_DOMAIN} {
     }
 }
 EOF
-    RELAY_URL="https://api.${RELAY_DOMAIN}"
+    RELAY_URL="https://api.${RELAY_DOMAIN}:${RELAY_PORT}"
   else
     # Non-mTLS mode (self-hosted / --no-mtls)
     if [[ "$MTLS_ENABLED" == "true" && -z "$CA_CERT_PATH" ]]; then

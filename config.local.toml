@@ -12,7 +12,7 @@ registration_difficulty = 10
 mtls_required = false
 
 [turn]
-secret = "turn_secret_change_me"
+secret = "" # Provide via SIGNALING_TURN_SECRET environment variable
 realm = "indidus"
 
 [relay]

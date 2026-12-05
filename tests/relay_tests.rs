@@ -1,6 +1,6 @@
 mod common;
 use common::{TestServer, generate_signature, solve_pow};
-use ed25519_dalek::SigningKey;
+use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
 use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use prost::Message;
@@ -12,9 +12,8 @@ async fn register_user(
     url: &str,
     username: &str,
     difficulty: u32,
-) -> (String, SigningKey) {
-    let mut rng = rand::thread_rng();
-    let sk = SigningKey::generate(&mut rng);
+) -> (String, HybridSigningKey) {
+    let sk = HybridSigningKey::generate();
     let pk_hex = hex::encode(sk.verifying_key().as_bytes());
     let pow = solve_pow(username, difficulty);
 
@@ -58,7 +57,7 @@ async fn test_relay_blob_storage() {
         .unwrap()
         .as_secs();
     let signature = generate_signature(
-        &signing_key.to_bytes(),
+        &*signing_key.to_seed_bytes(),
         "POST",
         "/shares",
         timestamp,
@@ -132,7 +131,7 @@ async fn test_relay_revocation() {
         .unwrap()
         .as_secs();
     let signature = generate_signature(
-        &signing_key.to_bytes(),
+        &*signing_key.to_seed_bytes(),
         "POST",
         "/shares",
         timestamp,
@@ -160,7 +159,13 @@ async fn test_relay_revocation() {
         .unwrap()
         .as_secs();
     let path = format!("/shares/{}", share_id);
-    let signature = generate_signature(&signing_key.to_bytes(), "DELETE", &path, timestamp, &[]);
+    let signature = generate_signature(
+        &*signing_key.to_seed_bytes(),
+        "DELETE",
+        &path,
+        timestamp,
+        &[],
+    );
 
     let resp = client
         .delete(server.url(&path))

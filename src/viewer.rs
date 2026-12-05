@@ -42,3 +42,24 @@ async fn serve_asset(path: String) -> impl IntoResponse {
             .unwrap(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_viewer_and_wasm_pkg_present() {
+        assert!(
+            Assets::get("index.html").is_some(),
+            "viewer index.html must be embedded"
+        );
+        assert!(
+            Assets::get("pkg/indidus_wasm_share_client.js").is_some(),
+            "pkg/indidus_wasm_share_client.js must be built and embedded"
+        );
+        assert!(
+            Assets::get("pkg/indidus_wasm_share_client_bg.wasm").is_some(),
+            "pkg/indidus_wasm_share_client_bg.wasm must be built and embedded"
+        );
+    }
+}

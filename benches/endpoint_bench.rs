@@ -1,12 +1,12 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use ed25519_dalek::{Signer, SigningKey};
+use crypto::HybridSigningKey;
 use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use indidus_relay_signaling::{Config, server::AppState};
 use prost::Message;
-use rand::{Rng, thread_rng};
 use reqwest::Client;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha512};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
@@ -30,6 +30,7 @@ impl TestServer {
         config.server.port = 0;
         config.database.path = db_path;
         config.auth.registration_difficulty = 8; // Low for endpoint bench
+        config.gate.mtls_required = false;
         config.rate_limit.enabled = false;
 
         let listener = rt.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
@@ -60,19 +61,11 @@ impl TestServer {
 fn solve_pow(username: &str, difficulty: u32) -> u64 {
     let mut nonce: u64 = 0;
     loop {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha512::new();
         hasher.update(username.as_bytes());
         hasher.update(nonce.to_be_bytes());
-        let result = hasher.finalize();
-        let mut leading_zeros = 0;
-        for &byte in result.as_slice() {
-            let zeros = byte.leading_zeros();
-            leading_zeros += zeros;
-            if zeros < 8 {
-                break;
-            }
-        }
-        if leading_zeros >= difficulty {
+        let result: [u8; 64] = hasher.finalize().into();
+        if crypto::pow::check_difficulty_512(&result, difficulty) {
             return nonce;
         }
         nonce += 1;
@@ -80,20 +73,19 @@ fn solve_pow(username: &str, difficulty: u32) -> u64 {
 }
 
 fn generate_signature(
-    pk_bytes: &[u8],
+    signing_key: &HybridSigningKey,
     method: &str,
     path: &str,
     timestamp: &str,
     body: &[u8],
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(body);
-    let body_hash = hex::encode(hasher.finalize());
+    let body_hash = hex::encode(crypto::hmac::sha512(body));
     let signed_data = format!("{}|{}|{}|{}", method, path, timestamp, body_hash);
-    let signing_key = SigningKey::from_bytes(pk_bytes.try_into().unwrap());
     let signature = signing_key.sign(signed_data.as_bytes());
-    hex::encode(signature.to_bytes())
+    hex::encode(signature.as_bytes())
 }
+
+static BENCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn bench_signaling_endpoints(c: &mut Criterion) {
     let server = TestServer::setup();
@@ -102,9 +94,8 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
     // 1. /register
     c.bench_function("endpoint_signaling_register", |b| {
         b.to_async(&server.runtime).iter(|| async {
-            let mut rng = thread_rng();
-            let username = format!("user_{}", rng.r#gen::<u64>());
-            let signing_key = SigningKey::generate(&mut rng);
+            let username = format!("user_{}", BENCH_COUNTER.fetch_add(1, Ordering::Relaxed));
+            let signing_key = HybridSigningKey::generate();
             let pk_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
             let pow_nonce = solve_pow(&username, server.config.auth.registration_difficulty);
@@ -132,8 +123,7 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
     // 2. /devices (list)
     let (fixed_username, fixed_signing_key) = server.runtime.block_on(async {
         let username = "fixed_user";
-        let mut rng = rand::thread_rng();
-        let sk = SigningKey::generate(&mut rng);
+        let sk = HybridSigningKey::generate();
         let pk_hex = hex::encode(sk.verifying_key().as_bytes());
         let pow = solve_pow(username, server.config.auth.registration_difficulty);
 
@@ -164,7 +154,7 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
                 .as_secs()
                 .to_string();
             let signature = generate_signature(
-                &fixed_signing_key.to_bytes(),
+                &fixed_signing_key,
                 "GET",
                 "/devices",
                 &timestamp,

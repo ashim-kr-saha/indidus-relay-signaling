@@ -89,6 +89,7 @@ impl Db {
                 name TEXT,
                 last_active DATETIME DEFAULT CURRENT_TIMESTAMP,
                 protocol_version INTEGER DEFAULT 1,
+                node_id TEXT,
                 FOREIGN KEY(identity_id) REFERENCES identities(id)
             );
 
@@ -157,6 +158,8 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_devices_identity ON devices(identity_id);
         ",
         )?;
+        // Backfill node_id column for existing local databases created before v6 proto
+        let _ = conn.execute("ALTER TABLE devices ADD COLUMN node_id TEXT", []);
 
         info!("Database schema initialized successfully.");
         Ok(())
@@ -231,12 +234,13 @@ impl Db {
         public_key: &[u8],
         name: Option<&str>,
         protocol_version: u32,
+        node_id: Option<&str>,
     ) -> anyhow::Result<String> {
         let conn = self.pool.get()?;
         let id = uuid::Uuid::new_v4().to_string();
         conn.execute(
-            "INSERT INTO devices (id, identity_id, public_key, name, protocol_version) VALUES (?1, ?2, ?3, ?4, ?5)",
-            (&id, identity_id, public_key, name, protocol_version),
+            "INSERT INTO devices (id, identity_id, public_key, name, protocol_version, node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (&id, identity_id, public_key, name, protocol_version, node_id),
         )?;
         self.identity_cache.invalidate(&public_key.to_vec());
         Ok(id)
@@ -248,7 +252,7 @@ impl Db {
     ) -> anyhow::Result<Vec<DeviceResponse>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
-            "SELECT id, public_key, name, last_active, protocol_version FROM devices WHERE identity_id = ?1",
+            "SELECT id, public_key, name, last_active, protocol_version, node_id FROM devices WHERE identity_id = ?1",
         )?;
         let rows = stmt.query_map([identity_id], |row| {
             let public_key: Vec<u8> = row.get(1)?;
@@ -258,6 +262,7 @@ impl Db {
                 name: row.get(2)?,
                 last_active: row.get(3)?,
                 protocol_version: row.get(4)?,
+                node_id: row.get(5)?,
             })
         })?;
 

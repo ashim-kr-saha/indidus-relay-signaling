@@ -14,8 +14,7 @@ async fn test_registration_rate_limiting() {
 
     let mut success_count = 0;
     let mut throttled_count = 0;
-    let mut rng = rand::thread_rng();
-    let signing_key = ed25519_dalek::SigningKey::generate(&mut rng);
+    let signing_key = crypto::HybridSigningKey::generate();
     let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
     for i in 0..10 {

@@ -139,18 +139,31 @@ async fn handle_signaling_message(
                 return;
             }
 
-            let msg_to_sign = format!(
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let ts_valid = (i128::from(now_ts) - i128::from(init.timestamp)).abs() <= 60;
+            let proto_msg = format!(
                 "WS_INIT:{}:{}:{}",
                 init.device_id, init.identity_id, init.timestamp
             );
+            let id_hash_hex = hex::encode(crypto::hmac::sha512(init.identity_id.as_bytes()));
+            let ffi_msg = format!(
+                "WS_INIT|{}|{}|{}",
+                init.device_id, init.timestamp, id_hash_hex
+            );
             let sig_bytes = hex::decode(&init.signature).unwrap_or_default();
             let pub_key_hex = device.public_key.clone();
+            let replay_bytes = sig_bytes.clone();
 
             // CPU Intensive Signature Verification with timeout
             let sig_verified = match tokio::time::timeout(
                 handshake_timeout,
                 tokio::task::spawn_blocking(move || {
-                    crate::auth::verify_signature(&msg_to_sign, &pub_key_hex, &sig_bytes)
+                    ts_valid
+                        && (crate::auth::verify_signature(&ffi_msg, &pub_key_hex, &sig_bytes)
+                            || crate::auth::verify_signature(&proto_msg, &pub_key_hex, &sig_bytes))
                 }),
             )
             .await
@@ -159,7 +172,12 @@ async fn handle_signaling_message(
                 _ => false,
             };
 
-            if sig_verified {
+            let ws_replay_key = hex::encode(crypto::hmac::sha512(
+                &[b"ws-init:".as_slice(), init.device_id.as_bytes(), b":", replay_bytes.as_slice()]
+                    .concat(),
+            ));
+
+            if sig_verified && state.record_replay_token(&ws_replay_key) {
                 *current_device_id = Some(init.device_id.clone());
                 state.peers.insert(init.device_id.clone(), tx.clone());
                 tracing::info!("Device {} registered for signaling", init.device_id);

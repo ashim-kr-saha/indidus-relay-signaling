@@ -1,6 +1,6 @@
 mod common;
 use common::{TestServer, generate_signature, solve_pow};
-use ed25519_dalek::SigningKey;
+use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
 use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use prost::Message;
@@ -14,8 +14,7 @@ async fn test_full_lifecycle_v4() {
     let username = "testuser_e2e";
 
     // 1. Generate Identity
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::generate(&mut rng);
+    let signing_key = HybridSigningKey::generate();
     let public_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(public_key.as_bytes());
 
@@ -46,7 +45,7 @@ async fn test_full_lifecycle_v4() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&signing_key.to_bytes(), "POST", "/shares", timestamp, body);
+    let signature = generate_signature(&*signing_key.to_seed_bytes(), "POST", "/shares", timestamp, body);
 
     let res = client
         .post(server.url("/shares"))
@@ -79,7 +78,7 @@ async fn test_full_lifecycle_v4() {
         .unwrap()
         .as_secs();
     let signature = generate_signature(
-        &signing_key.to_bytes(),
+        &*signing_key.to_seed_bytes(),
         "DELETE",
         &format!("/shares/{}", share_id),
         timestamp,
