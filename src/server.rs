@@ -299,9 +299,12 @@ fn extract_verified_client_cert(conn: &rustls::ServerConnection) -> TlsVerifiedC
         tracing::warn!("Rejected client certificate that failed X.509 parsing");
         return TlsVerifiedClientCert(None);
     };
-    if parsed.signature_algorithm.algorithm.to_id_string() != ML_DSA_87_OID {
+    let sig_oid = parsed.signature_algorithm.algorithm.to_id_string();
+    let spki_oid = parsed.subject_pki.algorithm.algorithm.to_id_string();
+    if sig_oid != ML_DSA_87_OID || spki_oid != ML_DSA_87_OID {
         tracing::warn!(
-            sig_oid = %parsed.signature_algorithm.algorithm.to_id_string(),
+            sig_oid = %sig_oid,
+            spki_oid = %spki_oid,
             "Rejected non-ML-DSA-87 client certificate"
         );
         return TlsVerifiedClientCert(None);
