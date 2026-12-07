@@ -11,7 +11,9 @@ use axum::{
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
+use tower_governor::{
+    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::PeerIpKeyExtractor,
+};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone, Debug)]
@@ -99,6 +101,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
     // Rate limiting configuration: 1 request every 2 seconds (30/min) per IP
     let _governor_config = Arc::new(
         GovernorConfigBuilder::default()
+            .key_extractor(PeerIpKeyExtractor)
             .per_second(1)
             .burst_size(5)
             .finish()
@@ -142,6 +145,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
     if state.config.rate_limit.enabled {
         let governor_config = Arc::new(
             GovernorConfigBuilder::default()
+                .key_extractor(PeerIpKeyExtractor)
                 .per_second(state.config.rate_limit.requests_per_second as u64)
                 .burst_size(state.config.rate_limit.burst_size)
                 .finish()
@@ -268,13 +272,41 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+fn pinned_outbound_crypto_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
+    let mut provider = default_provider();
+    provider.cipher_suites = vec![
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    ];
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    provider
+}
+
 pub fn build_tls_acceptor(
     config: &crate::config::TlsConfig,
 ) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     let mut base_provider = rustls::crypto::aws_lc_rs::default_provider();
+    base_provider.cipher_suites = vec![
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
     base_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     let provider = Arc::new(base_provider);
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = pinned_outbound_crypto_provider().install_default();
 
     let cert_path = config
         .cert_path
