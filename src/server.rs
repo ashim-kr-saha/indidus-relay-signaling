@@ -115,14 +115,19 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/turn", get(crate::turn::get_turn_credentials))
         .route("/audit", get(crate::audit::get_audit_logs))
         .route("/push/{device_id}", get(crate::push::push_stream))
-        .route("/vaults/invites", get(crate::vaults::list_vault_invites))
         .route(
-            "/vaults/invites/{id}/accept",
-            post(crate::vaults::accept_vault_invite),
+            "/collections/invites/{id}/accept",
+            post(crate::collections::accept_collection_invite),
         )
         .route(
-            "/vaults/{id}/members",
-            get(crate::vaults::list_vault_members),
+            "/collections/{id}/members",
+            get(crate::collections::list_collection_members),
+        )
+        .route(
+            "/collections/{id}/snapshot",
+            axum::routing::put(crate::collections::put_collection_snapshot)
+                .get(crate::collections::get_collection_snapshot)
+                .delete(crate::collections::delete_collection_snapshot),
         )
         .route("/ws", get(crate::signaling::signaling_handler))
         .route("/mailbox", post(crate::mailbox::enqueue_message))
@@ -186,8 +191,9 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
-                "/vaults/invite",
-                post(crate::vaults::invite_to_vault)
+                "/collections/invites",
+                post(crate::collections::invite_to_collection)
+                    .get(crate::collections::list_collection_invites)
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
@@ -211,7 +217,11 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 "/friends",
                 post(crate::friends::send_friend_request).get(crate::friends::list_friends),
             )
-            .route("/vaults/invite", post(crate::vaults::invite_to_vault))
+            .route(
+                "/collections/invites",
+                post(crate::collections::invite_to_collection)
+                    .get(crate::collections::list_collection_invites),
+            )
             .route("/pairing/initiate", post(crate::pairing::initiate_pairing));
     }
 

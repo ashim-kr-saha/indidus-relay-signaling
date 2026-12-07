@@ -61,19 +61,33 @@ pub struct MailboxMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VaultInviteResponse {
+pub struct CollectionInviteResponse {
     pub id: String,
-    pub vault_id: String,
+    pub collection_id: String,
     pub inviter_username: String,
     pub status: String,
     pub created_at: String,
     pub role: String,
+    pub invite_ticket_blob: Vec<u8>,
+    pub acceptance_blob: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VaultMemberResponse {
+pub struct CollectionMemberResponse {
     pub user_id: String,
     pub username: String,
     pub role: String,
     pub joined_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionSnapshotRecord {
+    pub collection_id: String,
+    pub epoch: u64,
+    pub allow_offline_access: bool,
+    pub signer_device_id: String,
+    pub signer_verifying_key: Vec<u8>,
+    pub snapshot_blob: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub created_at: String,
 }

@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod auth;
+pub mod collections;
 pub mod config;
 pub mod db;
 pub mod devices;
@@ -14,7 +15,6 @@ pub mod relay;
 pub mod server;
 pub mod signaling;
 pub mod turn;
-pub mod vaults;
 pub mod viewer;
 
 pub use config::Config;

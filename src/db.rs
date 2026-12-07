@@ -1,6 +1,6 @@
 use crate::models::user::{
-    AuditLogEntry, DeviceResponse, FriendResponse, MailboxMessage, VaultInviteResponse,
-    VaultMemberResponse,
+    AuditLogEntry, CollectionInviteResponse, CollectionMemberResponse, CollectionSnapshotRecord,
+    DeviceResponse, FriendResponse, MailboxMessage,
 };
 use chrono::{DateTime, Utc};
 use mini_moka::sync::Cache;
@@ -123,25 +123,39 @@ impl Db {
                 FOREIGN KEY(owner_identity_id) REFERENCES identities(id)
             );
 
-            CREATE TABLE IF NOT EXISTS vault_members (
-                vault_id TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS collection_members (
+                collection_id TEXT NOT NULL,
                 identity_id TEXT NOT NULL,
-                role TEXT NOT NULL, -- 'admin', 'editor', 'viewer'
+                role TEXT NOT NULL, -- 'owner', 'custodian', 'member'
                 joined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY(vault_id, identity_id),
+                PRIMARY KEY(collection_id, identity_id),
                 FOREIGN KEY(identity_id) REFERENCES identities(id)
             );
 
-            CREATE TABLE IF NOT EXISTS vault_invites (
+            CREATE TABLE IF NOT EXISTS collection_invites (
                 id TEXT PRIMARY KEY,
-                vault_id TEXT NOT NULL,
+                collection_id TEXT NOT NULL,
                 inviter_identity_id TEXT NOT NULL,
                 invitee_identity_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 status TEXT NOT NULL, -- 'pending', 'accepted', 'rejected'
+                invite_ticket_blob BLOB NOT NULL,
+                acceptance_blob BLOB,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(inviter_identity_id) REFERENCES identities(id),
                 FOREIGN KEY(invitee_identity_id) REFERENCES identities(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS collection_snapshots (
+                collection_id TEXT PRIMARY KEY,
+                epoch INTEGER NOT NULL,
+                allow_offline_access INTEGER NOT NULL,
+                signer_device_id TEXT NOT NULL,
+                signer_verifying_key BLOB NOT NULL,
+                snapshot_blob BLOB NOT NULL,
+                signature BLOB NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -155,7 +169,7 @@ impl Db {
 
             CREATE INDEX IF NOT EXISTS idx_mailbox_target ON mailbox(target_device_id);
             CREATE INDEX IF NOT EXISTS idx_audit_logs_identity ON audit_logs(identity_id);
-            CREATE INDEX IF NOT EXISTS idx_vault_members_vault ON vault_members(vault_id);
+            CREATE INDEX IF NOT EXISTS idx_collection_members_collection ON collection_members(collection_id);
             CREATE INDEX IF NOT EXISTS idx_devices_identity ON devices(identity_id);
         ",
         )?;
@@ -631,52 +645,63 @@ impl Db {
         Ok(messages)
     }
 
-    // --- Vault Operations ---
+    // --- Shared Collection Operations ---
 
-    pub fn is_vault_member(&self, vault_id: &str, identity_id: &str) -> anyhow::Result<bool> {
+    pub fn is_collection_member(&self, collection_id: &str, identity_id: &str) -> anyhow::Result<bool> {
         let conn = self.pool.get()?;
         let exists: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM vault_members WHERE vault_id = ?1 AND identity_id = ?2",
-                [vault_id, identity_id],
+                "SELECT 1 FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, identity_id],
                 |row| row.get(0),
             )
             .optional()?;
         Ok(exists.is_some())
     }
 
-    pub fn create_vault_invite(
+    pub fn create_collection_invite(
         &self,
-        vault_id: &str,
+        collection_id: &str,
         inviter_identity_id: &str,
         invitee_username: &str,
         role: &str,
+        invite_ticket_blob: &[u8],
     ) -> anyhow::Result<String> {
+        let normalized_role = role.trim().to_ascii_lowercase();
+        if !matches!(normalized_role.as_str(), "owner" | "custodian" | "member") {
+            return Err(anyhow::anyhow!("Invalid collection role: {}", role));
+        }
+
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
 
         let member_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM vault_members WHERE vault_id = ?1",
-            [vault_id],
+            "SELECT COUNT(*) FROM collection_members WHERE collection_id = ?1",
+            [collection_id],
             |row| row.get(0),
         )?;
         if member_count == 0 {
             tx.execute(
-                "INSERT INTO vault_members (vault_id, identity_id, role) VALUES (?1, ?2, 'owner')",
-                [vault_id, inviter_identity_id],
+                "INSERT INTO collection_members (collection_id, identity_id, role) VALUES (?1, ?2, 'owner')",
+                [collection_id, inviter_identity_id],
             )?;
         } else {
             let inviter_role: Option<String> = tx
                 .query_row(
-                    "SELECT role FROM vault_members WHERE vault_id = ?1 AND identity_id = ?2",
-                    [vault_id, inviter_identity_id],
+                    "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                    [collection_id, inviter_identity_id],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if !matches!(inviter_role.as_deref(), Some("owner" | "admin")) {
-                return Err(anyhow::anyhow!(
-                    "Only vault owners or admins can invite members"
-                ));
+            match inviter_role.as_deref() {
+                Some("owner") => {}
+                Some("custodian") if normalized_role == "member" => {}
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "Not authorized to invite role '{}' into collection",
+                        normalized_role
+                    ));
+                }
             }
         }
 
@@ -688,36 +713,46 @@ impl Db {
 
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO vault_invites (id, vault_id, inviter_identity_id, invitee_identity_id, role, status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
-            [&id, vault_id, inviter_identity_id, &invitee_identity_id, role],
+            "INSERT INTO collection_invites (id, collection_id, inviter_identity_id, invitee_identity_id, role, status, invite_ticket_blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            rusqlite::params![
+                &id,
+                collection_id,
+                inviter_identity_id,
+                &invitee_identity_id,
+                normalized_role,
+                invite_ticket_blob
+            ],
         )?;
 
         tx.commit()?;
         Ok(id)
     }
 
-    pub fn get_pending_vault_invites(
+    pub fn get_pending_collection_invites(
         &self,
         identity_id: &str,
-    ) -> anyhow::Result<Vec<VaultInviteResponse>> {
+    ) -> anyhow::Result<Vec<CollectionInviteResponse>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
             "
-            SELECT i.id, i.vault_id, iden.username, i.status, i.created_at, i.role
-            FROM vault_invites i
+            SELECT i.id, i.collection_id, iden.username, i.status, i.created_at, i.role, i.invite_ticket_blob, i.acceptance_blob
+            FROM collection_invites i
             JOIN identities iden ON iden.id = i.inviter_identity_id
             WHERE i.invitee_identity_id = ?1 AND i.status = 'pending'
         ",
         )?;
 
         let rows = stmt.query_map([identity_id], |row| {
-            Ok(VaultInviteResponse {
+            Ok(CollectionInviteResponse {
                 id: row.get(0)?,
-                vault_id: row.get(1)?,
+                collection_id: row.get(1)?,
                 inviter_username: row.get(2)?,
                 status: row.get(3)?,
                 created_at: row.get(4)?,
                 role: row.get(5)?,
+                invite_ticket_blob: row.get(6)?,
+                acceptance_blob: row.get(7)?,
             })
         })?;
 
@@ -728,35 +763,37 @@ impl Db {
         Ok(invites)
     }
 
-    pub fn respond_to_vault_invite(
+    pub fn respond_to_collection_invite(
         &self,
         invite_id: &str,
         identity_id: &str,
         status: &str,
+        acceptance_blob: &[u8],
     ) -> anyhow::Result<()> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
 
         let updated = tx.execute(
-            "UPDATE vault_invites SET status = ?1 WHERE id = ?2 AND invitee_identity_id = ?3 AND status = 'pending'",
-            [status, invite_id, identity_id],
+            "UPDATE collection_invites SET status = ?1, acceptance_blob = ?2
+             WHERE id = ?3 AND invitee_identity_id = ?4 AND status = 'pending'",
+            rusqlite::params![status, acceptance_blob, invite_id, identity_id],
         )?;
         if updated == 0 {
             return Err(anyhow::anyhow!(
-                "Vault invite not found, already processed, or not addressed to caller"
+                "Collection invite not found, already processed, or not addressed to caller"
             ));
         }
 
         if status == "accepted" {
-            let (vault_id, role): (String, String) = tx.query_row(
-                "SELECT vault_id, role FROM vault_invites WHERE id = ?1 AND invitee_identity_id = ?2",
+            let (collection_id, role): (String, String) = tx.query_row(
+                "SELECT collection_id, role FROM collection_invites WHERE id = ?1 AND invitee_identity_id = ?2",
                 [invite_id, identity_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
 
             tx.execute(
-                "INSERT OR IGNORE INTO vault_members (vault_id, identity_id, role) VALUES (?1, ?2, ?3)",
-                [vault_id, identity_id.to_string(), role],
+                "INSERT OR IGNORE INTO collection_members (collection_id, identity_id, role) VALUES (?1, ?2, ?3)",
+                [collection_id, identity_id.to_string(), role],
             )?;
         }
 
@@ -764,19 +801,22 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_vault_members(&self, vault_id: &str) -> anyhow::Result<Vec<VaultMemberResponse>> {
+    pub fn get_collection_members(
+        &self,
+        collection_id: &str,
+    ) -> anyhow::Result<Vec<CollectionMemberResponse>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
             "
             SELECT m.identity_id, iden.username, m.role, m.joined_at
-            FROM vault_members m
+            FROM collection_members m
             JOIN identities iden ON iden.id = m.identity_id
-            WHERE m.vault_id = ?1
+            WHERE m.collection_id = ?1
         ",
         )?;
 
-        let rows = stmt.query_map([vault_id], |row| {
-            Ok(VaultMemberResponse {
+        let rows = stmt.query_map([collection_id], |row| {
+            Ok(CollectionMemberResponse {
                 user_id: row.get(0)?,
                 username: row.get(1)?,
                 role: row.get(2)?,
@@ -789,6 +829,159 @@ impl Db {
             members.push(member?);
         }
         Ok(members)
+    }
+
+    pub fn upsert_collection_snapshot(
+        &self,
+        caller_identity_id: &str,
+        record: &CollectionSnapshotRecord,
+    ) -> anyhow::Result<()> {
+        if record.epoch == 0 {
+            return Err(anyhow::anyhow!("Collection epoch must be >= 1"));
+        }
+
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+
+        let member_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM collection_members WHERE collection_id = ?1",
+            [&record.collection_id],
+            |r| r.get(0),
+        )?;
+        if member_count == 0 {
+            tx.execute(
+                "INSERT INTO collection_members (collection_id, identity_id, role) VALUES (?1, ?2, 'owner')",
+                [&record.collection_id, caller_identity_id],
+            )?;
+        } else {
+            let caller_role: Option<String> = tx
+                .query_row(
+                    "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                    [&record.collection_id, caller_identity_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(caller_role.as_deref(), Some("owner" | "custodian")) {
+                return Err(anyhow::anyhow!(
+                    "Only active collection owners or custodians may push epoch snapshots"
+                ));
+            }
+        }
+
+        let existing_epoch: Option<u64> = tx
+            .query_row(
+                "SELECT epoch FROM collection_snapshots WHERE collection_id = ?1",
+                [&record.collection_id],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .optional()?;
+        if let Some(prev) = existing_epoch
+            && record.epoch < prev
+        {
+            return Err(anyhow::anyhow!(
+                "Epoch regression rejected: stored epoch {}, got {}",
+                prev,
+                record.epoch
+            ));
+        }
+
+        // Atomic overwrite purges prior epoch snapshot bytes for this collection
+        tx.execute(
+            "INSERT INTO collection_snapshots (
+                collection_id, epoch, allow_offline_access, signer_device_id,
+                signer_verifying_key, snapshot_blob, signature, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)
+             ON CONFLICT(collection_id) DO UPDATE SET
+                epoch = excluded.epoch,
+                allow_offline_access = excluded.allow_offline_access,
+                signer_device_id = excluded.signer_device_id,
+                signer_verifying_key = excluded.signer_verifying_key,
+                snapshot_blob = excluded.snapshot_blob,
+                signature = excluded.signature,
+                created_at = excluded.created_at,
+                updated_at = CURRENT_TIMESTAMP",
+            rusqlite::params![
+                record.collection_id,
+                record.epoch as i64,
+                i32::from(record.allow_offline_access),
+                record.signer_device_id,
+                record.signer_verifying_key,
+                record.snapshot_blob,
+                record.signature,
+                record.created_at,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_collection_snapshot(
+        &self,
+        caller_identity_id: &str,
+        collection_id: &str,
+    ) -> anyhow::Result<Option<CollectionSnapshotRecord>> {
+        let conn = self.pool.get()?;
+        let is_member: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_member.is_none() {
+            return Err(anyhow::anyhow!(
+                "Caller is not a member of collection {}",
+                collection_id
+            ));
+        }
+
+        conn.query_row(
+            "SELECT collection_id, epoch, allow_offline_access, signer_device_id,
+                    signer_verifying_key, snapshot_blob, signature, created_at
+             FROM collection_snapshots WHERE collection_id = ?1",
+            [collection_id],
+            |r| {
+                Ok(CollectionSnapshotRecord {
+                    collection_id: r.get(0)?,
+                    epoch: r.get::<_, i64>(1)?.max(0) as u64,
+                    allow_offline_access: r.get::<_, i32>(2)? != 0,
+                    signer_device_id: r.get(3)?,
+                    signer_verifying_key: r.get(4)?,
+                    snapshot_blob: r.get(5)?,
+                    signature: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_collection_snapshot(
+        &self,
+        caller_identity_id: &str,
+        collection_id: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.pool.get()?;
+        let role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !matches!(role.as_deref(), Some("owner" | "custodian")) {
+            return Err(anyhow::anyhow!(
+                "Only collection owner or custodian may purge relay snapshots"
+            ));
+        }
+
+        let deleted = conn.execute(
+            "DELETE FROM collection_snapshots WHERE collection_id = ?1",
+            [collection_id],
+        )?;
+        Ok(deleted > 0)
     }
 
     // --- Audit Log ---

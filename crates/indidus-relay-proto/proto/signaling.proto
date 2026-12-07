@@ -104,34 +104,52 @@ message MailboxResponse {
     repeated MailboxEntry messages = 1;
 }
 
-message VaultInviteRequest {
-    string vault_id = 1;
+message CollectionInviteRequest {
+    string collection_id = 1;
     string invitee_username = 2;
-    string role = 3;
+    string role = 3; // "owner", "custodian", "member"
+    bytes invite_ticket_blob = 4; // Signed PQC challenge ticket (zero CollectionKey)
 }
 
-message VaultInviteResponse {
+message CollectionInviteResponse {
     string id = 1;
-    string vault_id = 2;
+    string collection_id = 2;
     string inviter_username = 3;
     string status = 4;
     string created_at = 5;
     string role = 6;
+    bytes invite_ticket_blob = 7;
+    optional bytes acceptance_blob = 8;
 }
 
-message VaultMemberResponse {
+message AcceptCollectionInviteRequest {
+    bytes acceptance_blob = 1;
+}
+
+message CollectionMemberResponse {
     string user_id = 1;
     string username = 2;
     string role = 3;
     string joined_at = 4;
 }
 
-message VaultInvitesList {
-    repeated VaultInviteResponse invites = 1;
+message CollectionInvitesList {
+    repeated CollectionInviteResponse invites = 1;
 }
 
-message VaultMembersList {
-    repeated VaultMemberResponse members = 1;
+message CollectionMembersList {
+    repeated CollectionMemberResponse members = 1;
+}
+
+message CollectionEpochSnapshot {
+    string collection_id = 1;
+    uint64 epoch = 2;
+    bool allow_offline_access = 3;
+    string signer_device_id = 4;
+    bytes signer_verifying_key = 5;
+    bytes snapshot_blob = 6;
+    bytes signature = 7;
+    string created_at = 8;
 }
 
 message FriendRequest {
