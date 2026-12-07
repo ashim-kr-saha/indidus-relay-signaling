@@ -115,20 +115,6 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/turn", get(crate::turn::get_turn_credentials))
         .route("/audit", get(crate::audit::get_audit_logs))
         .route("/push/{device_id}", get(crate::push::push_stream))
-        .route(
-            "/collections/invites/{id}/accept",
-            post(crate::collections::accept_collection_invite),
-        )
-        .route(
-            "/collections/{id}/members",
-            get(crate::collections::list_collection_members),
-        )
-        .route(
-            "/collections/{id}/snapshot",
-            axum::routing::put(crate::collections::put_collection_snapshot)
-                .get(crate::collections::get_collection_snapshot)
-                .delete(crate::collections::delete_collection_snapshot),
-        )
         .route("/ws", get(crate::signaling::signaling_handler))
         .route("/mailbox", post(crate::mailbox::enqueue_message))
         .route("/mailbox/{device_id}", get(crate::mailbox::get_mailbox))
@@ -197,6 +183,29 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
+                "/collections/invites/{id}/accept",
+                post(crate::collections::accept_collection_invite)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/collections/{id}/members",
+                get(crate::collections::list_collection_members)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/collections/{id}/members/{member_id}",
+                delete(crate::collections::remove_collection_member)
+                    .patch(crate::collections::update_collection_member_role)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/collections/{id}/snapshot",
+                axum::routing::put(crate::collections::put_collection_snapshot)
+                    .get(crate::collections::get_collection_snapshot)
+                    .delete(crate::collections::delete_collection_snapshot)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
                 "/pairing/initiate",
                 post(crate::pairing::initiate_pairing)
                     .layer(GovernorLayer::new(governor_config.clone())),
@@ -221,6 +230,25 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 "/collections/invites",
                 post(crate::collections::invite_to_collection)
                     .get(crate::collections::list_collection_invites),
+            )
+            .route(
+                "/collections/invites/{id}/accept",
+                post(crate::collections::accept_collection_invite),
+            )
+            .route(
+                "/collections/{id}/members",
+                get(crate::collections::list_collection_members),
+            )
+            .route(
+                "/collections/{id}/members/{member_id}",
+                delete(crate::collections::remove_collection_member)
+                    .patch(crate::collections::update_collection_member_role),
+            )
+            .route(
+                "/collections/{id}/snapshot",
+                axum::routing::put(crate::collections::put_collection_snapshot)
+                    .get(crate::collections::get_collection_snapshot)
+                    .delete(crate::collections::delete_collection_snapshot),
             )
             .route("/pairing/initiate", post(crate::pairing::initiate_pairing));
     }

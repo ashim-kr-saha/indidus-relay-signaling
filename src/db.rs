@@ -831,6 +831,153 @@ impl Db {
         Ok(members)
     }
 
+    pub fn remove_collection_member(
+        &self,
+        collection_id: &str,
+        caller_identity_id: &str,
+        target_member: &str,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+
+        let caller_role: Option<String> = tx
+            .query_row(
+                "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        // Allow targeting either identity_id or username for convenience
+        let resolved_target_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM identities WHERE id = ?1 OR username = ?1",
+                [target_member],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(target_identity_id) = resolved_target_id else {
+            return Ok(false);
+        };
+
+        let target_role: Option<String> = tx
+            .query_row(
+                "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, &target_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(target_role) = target_role else {
+            return Ok(false);
+        };
+
+        match (caller_role.as_deref(), target_role.as_str()) {
+            (Some("owner"), _) => {}
+            (Some("custodian"), "member") => {}
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "Not authorized to remove member with role '{}'",
+                    target_role
+                ));
+            }
+        }
+
+        if target_role == "owner" {
+            let owner_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM collection_members WHERE collection_id = ?1 AND role = 'owner'",
+                [collection_id],
+                |r| r.get(0),
+            )?;
+            if owner_count <= 1 {
+                return Err(anyhow::anyhow!(
+                    "Cannot remove the last owner of collection {}",
+                    collection_id
+                ));
+            }
+        }
+
+        let deleted = tx.execute(
+            "DELETE FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+            [collection_id, &target_identity_id],
+        )?;
+        // Cancel any pending invites for the removed user to prevent self-re-enrollment
+        tx.execute(
+            "UPDATE collection_invites SET status = 'rejected'
+             WHERE collection_id = ?1 AND invitee_identity_id = ?2 AND status = 'pending'",
+            [collection_id, &target_identity_id],
+        )?;
+
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn update_collection_member_role(
+        &self,
+        collection_id: &str,
+        caller_identity_id: &str,
+        target_member: &str,
+        new_role: &str,
+    ) -> anyhow::Result<()> {
+        let normalized_role = new_role.trim().to_ascii_lowercase();
+        if !matches!(normalized_role.as_str(), "owner" | "custodian" | "member") {
+            return Err(anyhow::anyhow!("Invalid collection role: {}", new_role));
+        }
+
+        let mut conn = self.pool.get()?;
+        let tx = conn.transaction()?;
+
+        let caller_role: Option<String> = tx
+            .query_row(
+                "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if caller_role.as_deref() != Some("owner") {
+            return Err(anyhow::anyhow!(
+                "Only collection owners may change member roles"
+            ));
+        }
+
+        let target_identity_id: String = tx
+            .query_row(
+                "SELECT id FROM identities WHERE id = ?1 OR username = ?1",
+                [target_member],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Target member not found"))?;
+
+        let current_role: String = tx
+            .query_row(
+                "SELECT role FROM collection_members WHERE collection_id = ?1 AND identity_id = ?2",
+                [collection_id, &target_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Target user is not a member of this collection"))?;
+
+        if current_role == "owner" && normalized_role != "owner" {
+            let owner_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM collection_members WHERE collection_id = ?1 AND role = 'owner'",
+                [collection_id],
+                |r| r.get(0),
+            )?;
+            if owner_count <= 1 {
+                return Err(anyhow::anyhow!(
+                    "Collection must retain at least one owner"
+                ));
+            }
+        }
+
+        tx.execute(
+            "UPDATE collection_members SET role = ?1 WHERE collection_id = ?2 AND identity_id = ?3",
+            [&normalized_role, collection_id, &target_identity_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_collection_snapshot(
         &self,
         caller_identity_id: &str,
@@ -849,6 +996,12 @@ impl Db {
             |r| r.get(0),
         )?;
         if member_count == 0 {
+            if record.epoch != 1 {
+                return Err(anyhow::anyhow!(
+                    "Initial collection snapshot registration must start at epoch 1 (got {})",
+                    record.epoch
+                ));
+            }
             tx.execute(
                 "INSERT INTO collection_members (collection_id, identity_id, role) VALUES (?1, ?2, 'owner')",
                 [&record.collection_id, caller_identity_id],

@@ -141,6 +141,10 @@ message CollectionMembersList {
     repeated CollectionMemberResponse members = 1;
 }
 
+message UpdateCollectionMemberRoleRequest {
+    string role = 1; // "owner", "custodian", "member"
+}
+
 message CollectionEpochSnapshot {
     string collection_id = 1;
     uint64 epoch = 2;

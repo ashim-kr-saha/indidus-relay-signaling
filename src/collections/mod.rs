@@ -7,13 +7,44 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     response::IntoResponse,
 };
+use chrono::DateTime;
 use indidus_relay_proto::signaling::{
     AcceptCollectionInviteRequest, CollectionEpochSnapshot, CollectionInviteRequest,
     CollectionInviteResponse, CollectionInvitesList, CollectionMemberResponse,
-    CollectionMembersList,
+    CollectionMembersList, UpdateCollectionMemberRoleRequest,
 };
 use prost::Message;
 use std::sync::Arc;
+use uuid::Uuid;
+
+const COLLECTION_SNAPSHOT_SIG_DOMAIN: &[u8] = b"indidus-col-snapshot-v1:";
+const MAX_COLLECTION_SNAPSHOT_BYTES: usize = 5 * 1024 * 1024; // 5 MiB cap per collection snapshot
+
+fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn build_epoch_snapshot_transcript(
+    collection_id: &Uuid,
+    epoch: u64,
+    allow_offline_access: bool,
+    signer_device_id: &str,
+    signer_vk: &[u8],
+    created_at_nanos: i128,
+    snapshot_blob: &[u8],
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(128 + snapshot_blob.len());
+    msg.extend_from_slice(COLLECTION_SNAPSHOT_SIG_DOMAIN);
+    msg.extend_from_slice(collection_id.as_bytes());
+    msg.extend_from_slice(&epoch.to_be_bytes());
+    msg.push(u8::from(allow_offline_access));
+    push_len_prefixed(&mut msg, signer_device_id.as_bytes());
+    push_len_prefixed(&mut msg, signer_vk);
+    msg.extend_from_slice(&created_at_nanos.to_be_bytes());
+    push_len_prefixed(&mut msg, snapshot_blob);
+    msg
+}
 
 pub async fn invite_to_collection(
     State(state): State<Arc<AppState>>,
@@ -146,6 +177,55 @@ pub async fn list_collection_members(
     Ok(Protobuf(CollectionMembersList { members: entries }))
 }
 
+pub async fn remove_collection_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path((collection_id, target_member)): Path<(String, String)>,
+) -> Result<impl IntoResponse> {
+    let caller_id =
+        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
+            .await?;
+
+    let removed = state
+        .db_call(move |db| db.remove_collection_member(&collection_id, &caller_id, &target_member))
+        .await
+        .map_err(|e| Error::Auth(e.to_string()))?;
+
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Ok(StatusCode::NOT_FOUND)
+    }
+}
+
+pub async fn update_collection_member_role(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path((collection_id, target_member)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<impl IntoResponse> {
+    let caller_id =
+        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
+            .await?;
+
+    let payload = UpdateCollectionMemberRoleRequest::decode(body)
+        .map_err(|e| Error::BadRequest(e.to_string()))?;
+    let role = payload.role;
+
+    state
+        .db_call(move |db| {
+            db.update_collection_member_role(&collection_id, &caller_id, &target_member, &role)
+        })
+        .await
+        .map_err(|e| Error::Auth(e.to_string()))?;
+
+    Ok(StatusCode::OK)
+}
+
 pub async fn put_collection_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -170,12 +250,53 @@ pub async fn put_collection_snapshot(
             "Snapshot epoch must be >= 1".to_string(),
         ));
     }
+    if payload.snapshot_blob.len() > MAX_COLLECTION_SNAPSHOT_BYTES {
+        return Err(Error::BadRequest(format!(
+            "Snapshot exceeds maximum allowed size ({MAX_COLLECTION_SNAPSHOT_BYTES} bytes)"
+        )));
+    }
 
-    // Validate PQC signature format up-front at the relay edge
-    crypto::HybridVerifyingKey::from_bytes(&payload.signer_verifying_key)
+    let parsed_cid = Uuid::parse_str(&payload.collection_id)
+        .map_err(|e| Error::BadRequest(format!("Invalid collection_id UUID: {e}")))?;
+    let parsed_ts = DateTime::parse_from_rfc3339(&payload.created_at)
+        .map_err(|e| Error::BadRequest(format!("Invalid RFC3339 created_at timestamp: {e}")))?;
+    let created_at_nanos = i128::from(parsed_ts.timestamp()) * 1_000_000_000
+        + i128::from(parsed_ts.timestamp_subsec_nanos());
+
+    // Bind signer_verifying_key to the authenticated caller's registered identity/device keys
+    let signer_vk_bytes = payload.signer_verifying_key.clone();
+    let signer_owner = state
+        .db_call(move |db| db.get_identity_by_public_key(&signer_vk_bytes))
+        .await?;
+    match signer_owner {
+        Some(info) if info.id == identity_id => {}
+        _ => {
+            return Err(Error::Auth(
+                "Snapshot signer_verifying_key does not belong to authenticated identity"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // Cryptographically verify hybrid Ed25519 + ML-DSA-87 signature over canonical transcript
+    let signer_vk = crypto::HybridVerifyingKey::from_bytes(&payload.signer_verifying_key)
         .map_err(|e| Error::BadRequest(format!("Invalid signer PQ verifying key: {e}")))?;
-    crypto::HybridSignature::from_bytes(&payload.signature)
+    let sig = crypto::HybridSignature::from_bytes(&payload.signature)
         .map_err(|e| Error::BadRequest(format!("Invalid PQ snapshot signature: {e}")))?;
+    let transcript = build_epoch_snapshot_transcript(
+        &parsed_cid,
+        payload.epoch,
+        payload.allow_offline_access,
+        &payload.signer_device_id,
+        &payload.signer_verifying_key,
+        created_at_nanos,
+        &payload.snapshot_blob,
+    );
+    signer_vk.verify(&transcript, &sig).map_err(|e| {
+        Error::Auth(format!(
+            "Invalid PQC snapshot signature over canonical transcript: {e}"
+        ))
+    })?;
 
     let record = CollectionSnapshotRecord {
         collection_id: payload.collection_id,
