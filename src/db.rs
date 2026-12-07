@@ -445,7 +445,9 @@ impl Db {
             [u1, u2, acceptor_identity_id],
         )?;
         if updated == 0 {
-            return Err(anyhow::anyhow!("No pending incoming friend request to accept"));
+            return Err(anyhow::anyhow!(
+                "No pending incoming friend request to accept"
+            ));
         }
         self.authorization_cache.invalidate_all();
         Ok(())
@@ -647,7 +649,11 @@ impl Db {
 
     // --- Shared Collection Operations ---
 
-    pub fn is_collection_member(&self, collection_id: &str, identity_id: &str) -> anyhow::Result<bool> {
+    pub fn is_collection_member(
+        &self,
+        collection_id: &str,
+        identity_id: &str,
+    ) -> anyhow::Result<bool> {
         let conn = self.pool.get()?;
         let exists: Option<i64> = conn
             .query_row(
@@ -964,9 +970,7 @@ impl Db {
                 |r| r.get(0),
             )?;
             if owner_count <= 1 {
-                return Err(anyhow::anyhow!(
-                    "Collection must retain at least one owner"
-                ));
+                return Err(anyhow::anyhow!("Collection must retain at least one owner"));
             }
         }
 
@@ -1221,9 +1225,10 @@ impl Db {
     /// Atomically fetches a share, enforces expiration and `max_views`, increments `view_count`,
     /// and deletes the share immediately if expired or once `max_views` is reached.
     pub fn get_and_consume_share(&self, id: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        type ShareConsumeRow = (Vec<u8>, Option<String>, Option<i32>, i32);
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-        let row: Option<(Vec<u8>, Option<String>, Option<i32>, i32)> = tx
+        let row: Option<ShareConsumeRow> = tx
             .query_row(
                 "SELECT payload, expires_at, max_views, view_count FROM shares WHERE id = ?1",
                 [id],

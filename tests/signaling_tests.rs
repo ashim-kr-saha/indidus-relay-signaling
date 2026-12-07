@@ -71,7 +71,8 @@ async fn test_mailbox_and_signaling() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&*bob_key.to_seed_bytes(), "GET", "/devices", timestamp, &[]);
+    let signature =
+        generate_signature(&*bob_key.to_seed_bytes(), "GET", "/devices", timestamp, &[]);
     let resp = client
         .get(server.url("/devices"))
         .header("X-Identity", "bob")
@@ -151,7 +152,10 @@ async fn test_mailbox_and_signaling() {
     }
     .encode(&mut stale_buf)
     .unwrap();
-    ws_stale.send(Message::Binary(stale_buf.into())).await.unwrap();
+    ws_stale
+        .send(Message::Binary(stale_buf.into()))
+        .await
+        .unwrap();
     let stale_resp = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws_stale.next())
         .await
         .unwrap()
@@ -165,7 +169,10 @@ async fn test_mailbox_and_signaling() {
     }
 
     // FFI canonical format WS_INIT|{device_id}|{ts}|{sha512(identity_id)} succeeds once and fails replay
-    let ffi_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let ffi_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let ffi_msg = format!("WS_INIT|{}|{}|{}", bob_device_id, ffi_ts, id_hash_hex);
     let ffi_sig = hex::encode(bob_key.sign(ffi_msg.as_bytes()).as_bytes());
     let mut ffi_buf = Vec::new();
@@ -181,7 +188,10 @@ async fn test_mailbox_and_signaling() {
     .unwrap();
 
     let (mut ws_ffi, _) = connect_async(server.ws_url()).await.unwrap();
-    ws_ffi.send(Message::Binary(ffi_buf.clone().into())).await.unwrap();
+    ws_ffi
+        .send(Message::Binary(ffi_buf.clone().into()))
+        .await
+        .unwrap();
     let ok_msg = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws_ffi.next())
         .await
         .unwrap()
@@ -193,7 +203,10 @@ async fn test_mailbox_and_signaling() {
     }
 
     let (mut ws_replay, _) = connect_async(server.ws_url()).await.unwrap();
-    ws_replay.send(Message::Binary(ffi_buf.into())).await.unwrap();
+    ws_replay
+        .send(Message::Binary(ffi_buf.into()))
+        .await
+        .unwrap();
     let replay_msg = tokio::time::timeout(tokio::time::Duration::from_secs(5), ws_replay.next())
         .await
         .unwrap()

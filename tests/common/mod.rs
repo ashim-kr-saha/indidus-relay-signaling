@@ -23,6 +23,22 @@ impl TestServer {
         Self::spawn_with_config(config, temp_db).await
     }
 
+    /// Spawn a test server with rate limiting disabled for multi-step functional suites.
+    #[allow(dead_code)]
+    pub async fn spawn_without_rate_limit() -> Self {
+        let temp_db = NamedTempFile::new().unwrap();
+        let db_path = temp_db.path().to_str().unwrap().to_string();
+
+        let mut config = Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 0;
+        config.database.path = db_path;
+        config.auth.registration_difficulty = 10;
+        config.rate_limit.enabled = false;
+
+        Self::spawn_with_config(config, temp_db).await
+    }
+
     /// Spawn a test server with `gate.mtls_required = true`.
     #[allow(dead_code)]
     pub async fn spawn_with_gate() -> Self {

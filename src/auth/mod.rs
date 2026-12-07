@@ -92,10 +92,13 @@ pub async fn verify_identity_key(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !crypto::constant_time_eq(provided.as_bytes(), expected_secret.as_bytes()) {
-            return Err(Error::Auth("Invalid or missing internal API secret".to_string()));
+            return Err(Error::Auth(
+                "Invalid or missing internal API secret".to_string(),
+            ));
         }
     } else if state.config.tls.enabled
-        || !remote.is_some_and(|Extension(axum::extract::ConnectInfo(addr))| addr.ip().is_loopback())
+        || !remote
+            .is_some_and(|Extension(axum::extract::ConnectInfo(addr))| addr.ip().is_loopback())
     {
         return Err(Error::Auth(
             "Internal API secret is required for /identities/verify-key".to_string(),
@@ -208,8 +211,8 @@ pub async fn authenticate_identity(
 
     // 1b. Canonical replay protection on state-mutating requests (decoded signature bytes + context)
     if !matches!(method, "GET" | "HEAD") {
-        let sig_bytes = hex::decode(signature)
-            .map_err(|_| Error::Auth("Invalid signature hex".to_string()))?;
+        let sig_bytes =
+            hex::decode(signature).map_err(|_| Error::Auth("Invalid signature hex".to_string()))?;
         let mut replay_hasher = Sha512::new();
         replay_hasher.update(b"http-auth:");
         replay_hasher.update(method.as_bytes());
@@ -221,7 +224,9 @@ pub async fn authenticate_identity(
         replay_hasher.update(&sig_bytes);
         let replay_key = hex::encode(replay_hasher.finalize());
         if !state.record_replay_token(&replay_key) {
-            return Err(Error::Auth("Replayed request signature rejected".to_string()));
+            return Err(Error::Auth(
+                "Replayed request signature rejected".to_string(),
+            ));
         }
     }
 

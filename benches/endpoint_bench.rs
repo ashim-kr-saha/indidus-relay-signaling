@@ -153,13 +153,8 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
                 .unwrap()
                 .as_secs()
                 .to_string();
-            let signature = generate_signature(
-                &fixed_signing_key,
-                "GET",
-                "/devices",
-                &timestamp,
-                &[],
-            );
+            let signature =
+                generate_signature(&fixed_signing_key, "GET", "/devices", &timestamp, &[]);
             let resp = client
                 .get(format!("{}/devices", server.url))
                 .header("X-Identity", &fixed_username)

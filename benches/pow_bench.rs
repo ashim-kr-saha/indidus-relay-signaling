@@ -60,11 +60,7 @@ fn check_difficulty_fast(hash: &[u8], difficulty: u32) -> bool {
         }
     }
 
-    if remaining_bits > 0 && (hash[full_bytes] >> (8 - remaining_bits)) != 0 {
-        return false;
-    }
-
-    true
+    remaining_bits == 0 || (hash[full_bytes] >> (8 - remaining_bits)) == 0
 }
 
 fn pow_benchmark(c: &mut Criterion) {

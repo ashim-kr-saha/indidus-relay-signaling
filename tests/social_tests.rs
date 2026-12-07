@@ -69,7 +69,13 @@ async fn test_friend_request_lifecycle() {
     let mut fbuf = Vec::new();
     freq.encode(&mut fbuf).unwrap();
 
-    let signature = generate_signature(&*alice_key.to_seed_bytes(), "POST", "/friends", timestamp, &fbuf);
+    let signature = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "POST",
+        "/friends",
+        timestamp,
+        &fbuf,
+    );
 
     let resp = client
         .post(server.url("/friends"))
@@ -108,7 +114,13 @@ async fn test_friend_request_lifecycle() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&*alice_key.to_seed_bytes(), "GET", "/friends", timestamp, &[]);
+    let signature = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "GET",
+        "/friends",
+        timestamp,
+        &[],
+    );
 
     let resp = client
         .get(server.url("/friends"))
@@ -155,7 +167,13 @@ async fn test_friend_request_lifecycle() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&*alice_key.to_seed_bytes(), "GET", "/friends", timestamp, &[]);
+    let signature = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "GET",
+        "/friends",
+        timestamp,
+        &[],
+    );
     let resp = client
         .get(server.url("/friends"))
         .header("X-Identity", "alice")

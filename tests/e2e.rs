@@ -45,7 +45,13 @@ async fn test_full_lifecycle_v4() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&*signing_key.to_seed_bytes(), "POST", "/shares", timestamp, body);
+    let signature = generate_signature(
+        &*signing_key.to_seed_bytes(),
+        "POST",
+        "/shares",
+        timestamp,
+        body,
+    );
 
     let res = client
         .post(server.url("/shares"))

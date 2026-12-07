@@ -178,8 +178,13 @@ async fn handle_signaling_message(
             };
 
             let ws_replay_key = hex::encode(crypto::hmac::sha512(
-                &[b"ws-init:".as_slice(), init.device_id.as_bytes(), b":", replay_bytes.as_slice()]
-                    .concat(),
+                &[
+                    b"ws-init:".as_slice(),
+                    init.device_id.as_bytes(),
+                    b":",
+                    replay_bytes.as_slice(),
+                ]
+                .concat(),
             ));
 
             if sig_verified && state.record_replay_token(&ws_replay_key) {
@@ -318,8 +323,14 @@ async fn handle_signaling_message(
             }
             for msg in batch.messages {
                 if let Some(content) = msg.content {
-                    handle_signaling_message(state, content, tx, current_device_id, batch_depth + 1)
-                        .await;
+                    handle_signaling_message(
+                        state,
+                        content,
+                        tx,
+                        current_device_id,
+                        batch_depth + 1,
+                    )
+                    .await;
                 }
             }
         }

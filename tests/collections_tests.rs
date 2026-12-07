@@ -91,11 +91,12 @@ fn build_snapshot(
 
 #[tokio::test]
 async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
-    let server = TestServer::spawn().await;
+    let server = TestServer::spawn_without_rate_limit().await;
     let client = Client::new();
     let diff = server.config.auth.registration_difficulty;
 
-    let (alice_pk, alice_key) = register_user(&client, &server.url("/register"), "alice_col", diff).await;
+    let (alice_pk, alice_key) =
+        register_user(&client, &server.url("/register"), "alice_col", diff).await;
     let (bob_pk, bob_key) = register_user(&client, &server.url("/register"), "bob_col", diff).await;
     let (eve_pk, eve_key) = register_user(&client, &server.url("/register"), "eve_col", diff).await;
 
@@ -103,7 +104,12 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
 
     // 1. Legacy /vaults/* routes must no longer exist (404)
     assert_eq!(
-        client.get(server.url("/vaults/invites")).send().await.unwrap().status(),
+        client
+            .get(server.url("/vaults/invites"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NOT_FOUND
     );
 
@@ -145,7 +151,13 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let mut ibuf = Vec::new();
     invite_req.encode(&mut ibuf).unwrap();
     let ts = now_secs();
-    let sig = generate_signature(&*alice_key.to_seed_bytes(), "POST", "/collections/invites", ts, &ibuf);
+    let sig = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "POST",
+        "/collections/invites",
+        ts,
+        &ibuf,
+    );
     let resp = client
         .post(server.url("/collections/invites"))
         .header("X-Identity", "alice_col")
@@ -162,7 +174,13 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
 
     // 3. Bob fetches pending invites and accepts
     let ts = now_secs();
-    let sig = generate_signature(&*bob_key.to_seed_bytes(), "GET", "/collections/invites", ts, &[]);
+    let sig = generate_signature(
+        &*bob_key.to_seed_bytes(),
+        "GET",
+        "/collections/invites",
+        ts,
+        &[],
+    );
     let resp = client
         .get(server.url("/collections/invites"))
         .header("X-Identity", "bob_col")
@@ -230,7 +248,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
         b"epoch-1-blob",
         "2026-12-07T00:00:00Z",
     );
-    forged_sig_snap.signature[0] ^= 0xff;
+    forged_sig_snap.snapshot_blob = b"tampered-epoch-1-blob".to_vec();
     let mut fbuf = Vec::new();
     forged_sig_snap.encode(&mut fbuf).unwrap();
     let ts = now_secs();
@@ -337,7 +355,13 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let mut stale_buf = Vec::new();
     stale_snap.encode(&mut stale_buf).unwrap();
     let ts = now_secs() + 3;
-    let sig = generate_signature(&*alice_key.to_seed_bytes(), "PUT", &snap_path, ts, &stale_buf);
+    let sig = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "PUT",
+        &snap_path,
+        ts,
+        &stale_buf,
+    );
     let resp = client
         .put(server.url(&snap_path))
         .header("X-Identity", "alice_col")
@@ -389,7 +413,13 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     .encode(&mut role_buf)
     .unwrap();
     let ts = now_secs() + 4;
-    let sig = generate_signature(&*alice_key.to_seed_bytes(), "PATCH", &bob_member_path, ts, &role_buf);
+    let sig = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "PATCH",
+        &bob_member_path,
+        ts,
+        &role_buf,
+    );
     let resp = client
         .patch(server.url(&bob_member_path))
         .header("X-Identity", "alice_col")
@@ -404,7 +434,13 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
 
     // Owner revokes Bob from relay membership
     let ts = now_secs() + 5;
-    let sig = generate_signature(&*alice_key.to_seed_bytes(), "DELETE", &bob_member_path, ts, &[]);
+    let sig = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "DELETE",
+        &bob_member_path,
+        ts,
+        &[],
+    );
     let resp = client
         .delete(server.url(&bob_member_path))
         .header("X-Identity", "alice_col")
@@ -468,4 +504,39 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn test_collection_snapshot_route_is_rate_limited() {
+    let server = TestServer::spawn().await;
+    let client = Client::new();
+    let diff = server.config.auth.registration_difficulty;
+
+    let (alice_pk, alice_key) =
+        register_user(&client, &server.url("/register"), "alice_rl", diff).await;
+    let col_id = Uuid::new_v4().to_string();
+    let snap_path = format!("/collections/{col_id}/snapshot");
+
+    let mut saw_429 = false;
+    for i in 0..25u64 {
+        let ts = now_secs() + i;
+        let sig = generate_signature(&*alice_key.to_seed_bytes(), "GET", &snap_path, ts, &[]);
+        let resp = client
+            .get(server.url(&snap_path))
+            .header("X-Identity", "alice_rl")
+            .header("X-Public-Key", &alice_pk)
+            .header("X-Timestamp", ts.to_string())
+            .header("X-Signature", sig)
+            .send()
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_429,
+        "Expected /collections/{{id}}/snapshot to enforce GovernorLayer rate limiting (429)"
+    );
 }

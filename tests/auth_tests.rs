@@ -44,7 +44,13 @@ async fn test_registration_and_device_management() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let signature = generate_signature(&*signing_key.to_seed_bytes(), "GET", "/devices", timestamp, &[]);
+    let signature = generate_signature(
+        &*signing_key.to_seed_bytes(),
+        "GET",
+        "/devices",
+        timestamp,
+        &[],
+    );
 
     let resp = client
         .get(server.url("/devices"))

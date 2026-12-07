@@ -66,9 +66,7 @@ pub async fn invite_to_collection(
     let role = payload.role.clone();
     let ticket_blob = payload.invite_ticket_blob.clone();
     let invite_id = state
-        .db_call(move |db| {
-            db.create_collection_invite(&c_id, &i_id, &i_user, &role, &ticket_blob)
-        })
+        .db_call(move |db| db.create_collection_invite(&c_id, &i_id, &i_user, &role, &ticket_blob))
         .await
         .map_err(|e| Error::Auth(e.to_string()))?;
 
@@ -130,7 +128,9 @@ pub async fn accept_collection_invite(
     let inv_id = invite_id.clone();
     let id = identity_id.clone();
     state
-        .db_call(move |db| db.respond_to_collection_invite(&inv_id, &id, "accepted", &acceptance_blob))
+        .db_call(move |db| {
+            db.respond_to_collection_invite(&inv_id, &id, "accepted", &acceptance_blob)
+        })
         .await
         .map_err(|e| Error::BadRequest(e.to_string()))?;
 
@@ -246,9 +246,7 @@ pub async fn put_collection_snapshot(
         ));
     }
     if payload.epoch == 0 {
-        return Err(Error::BadRequest(
-            "Snapshot epoch must be >= 1".to_string(),
-        ));
+        return Err(Error::BadRequest("Snapshot epoch must be >= 1".to_string()));
     }
     if payload.snapshot_blob.len() > MAX_COLLECTION_SNAPSHOT_BYTES {
         return Err(Error::BadRequest(format!(

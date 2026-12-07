@@ -268,7 +268,9 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-pub fn build_tls_acceptor(config: &crate::config::TlsConfig) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+pub fn build_tls_acceptor(
+    config: &crate::config::TlsConfig,
+) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     let mut base_provider = rustls::crypto::aws_lc_rs::default_provider();
     base_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     let provider = Arc::new(base_provider);
@@ -305,7 +307,8 @@ pub fn build_tls_acceptor(config: &crate::config::TlsConfig) -> anyhow::Result<t
         if let Some(crl_path) = &config.client_crl_path {
             let mut crl_reader = std::io::BufReader::new(std::fs::File::open(crl_path)?);
             let crls: Vec<rustls_pki_types::CertificateRevocationListDer<'static>> =
-                rustls_pemfile::crls(&mut crl_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+                rustls_pemfile::crls(&mut crl_reader)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
             if !crls.is_empty() {
                 verifier_builder = verifier_builder.with_crls(crls);
             }
@@ -445,7 +448,10 @@ pub async fn run_with_listener(
             });
         }
     } else {
-        tracing::info!("Starting server on {} (TLS disabled)", listener.local_addr()?);
+        tracing::info!(
+            "Starting server on {} (TLS disabled)",
+            listener.local_addr()?
+        );
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
