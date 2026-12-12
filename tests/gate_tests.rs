@@ -15,6 +15,7 @@ async fn register_proto(
 ) -> reqwest::Response {
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: pk_hex.to_string(),
         pow_nonce: pow,
     };

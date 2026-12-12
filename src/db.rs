@@ -78,6 +78,7 @@ impl Db {
             CREATE TABLE IF NOT EXISTS identities (
                 id TEXT PRIMARY KEY,
                 username TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
                 root_public_key BLOB NOT NULL,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
@@ -192,6 +193,7 @@ impl Db {
     pub fn create_identity_with_primary_device(
         &self,
         username: &str,
+        name: &str,
         root_public_key: &[u8],
     ) -> anyhow::Result<String> {
         let mut conn = self.pool.get()?;
@@ -199,8 +201,8 @@ impl Db {
 
         let identity_id = uuid::Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO identities (id, username, root_public_key) VALUES (?1, ?2, ?3)",
-            (&identity_id, username, root_public_key),
+            "INSERT INTO identities (id, username, name, root_public_key) VALUES (?1, ?2, ?3, ?4)",
+            (&identity_id, username, name, root_public_key),
         )?;
 
         let device_id = uuid::Uuid::new_v4().to_string();
@@ -212,6 +214,15 @@ impl Db {
         tx.commit()?;
         self.identity_cache.invalidate(&root_public_key.to_vec());
         Ok(identity_id)
+    }
+
+    pub fn update_identity_name(&self, identity_id: &str, new_name: &str) -> anyhow::Result<bool> {
+        let conn = self.pool.get()?;
+        let updated = conn.execute(
+            "UPDATE identities SET name = ?1 WHERE id = ?2",
+            [new_name, identity_id],
+        )?;
+        Ok(updated > 0)
     }
 
     pub fn get_identity_by_username(
@@ -409,7 +420,7 @@ impl Db {
     pub fn get_friends(&self, identity_id: &str) -> anyhow::Result<Vec<FriendResponse>> {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare("
-            SELECT i.username, f.status, 
+            SELECT i.username, i.name, f.status, 
                    (SELECT MAX(last_active) FROM devices d WHERE d.identity_id = i.id) as last_active
             FROM friends f
             JOIN identities i ON (i.id = f.identity_id_2 AND f.identity_id_1 = ?1) OR (i.id = f.identity_id_1 AND f.identity_id_2 = ?1)
@@ -417,8 +428,9 @@ impl Db {
         let rows = stmt.query_map([identity_id], |row| {
             Ok(FriendResponse {
                 username: row.get(0)?,
-                status: row.get(1)?,
-                last_active: row.get(2)?,
+                name: row.get(1)?,
+                status: row.get(2)?,
+                last_active: row.get(3)?,
             })
         })?;
 
@@ -742,7 +754,7 @@ impl Db {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
             "
-            SELECT i.id, i.collection_id, iden.username, i.status, i.created_at, i.role, i.invite_ticket_blob, i.acceptance_blob
+            SELECT i.id, i.collection_id, iden.username, iden.name, i.status, i.created_at, i.role, i.invite_ticket_blob, i.acceptance_blob
             FROM collection_invites i
             JOIN identities iden ON iden.id = i.inviter_identity_id
             WHERE i.invitee_identity_id = ?1 AND i.status = 'pending'
@@ -754,11 +766,12 @@ impl Db {
                 id: row.get(0)?,
                 collection_id: row.get(1)?,
                 inviter_username: row.get(2)?,
-                status: row.get(3)?,
-                created_at: row.get(4)?,
-                role: row.get(5)?,
-                invite_ticket_blob: row.get(6)?,
-                acceptance_blob: row.get(7)?,
+                inviter_name: row.get(3)?,
+                status: row.get(4)?,
+                created_at: row.get(5)?,
+                role: row.get(6)?,
+                invite_ticket_blob: row.get(7)?,
+                acceptance_blob: row.get(8)?,
             })
         })?;
 
@@ -814,7 +827,7 @@ impl Db {
         let conn = self.pool.get()?;
         let mut stmt = conn.prepare(
             "
-            SELECT m.identity_id, iden.username, m.role, m.joined_at
+            SELECT m.identity_id, iden.username, iden.name, m.role, m.joined_at
             FROM collection_members m
             JOIN identities iden ON iden.id = m.identity_id
             WHERE m.collection_id = ?1
@@ -825,8 +838,9 @@ impl Db {
             Ok(CollectionMemberResponse {
                 user_id: row.get(0)?,
                 username: row.get(1)?,
-                role: row.get(2)?,
-                joined_at: row.get(3)?,
+                name: row.get(2)?,
+                role: row.get(3)?,
+                joined_at: row.get(4)?,
             })
         })?;
 

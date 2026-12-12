@@ -60,6 +60,7 @@ pub async fn list_friends(
         .into_iter()
         .map(|f| FriendResponse {
             username: f.username,
+            name: f.name,
             status: f.status,
             last_active: f.last_active,
         })

@@ -18,6 +18,7 @@ async fn register_user(
 
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: pk_hex.clone(),
         pow_nonce: pow,
     };
@@ -36,7 +37,7 @@ async fn register_user(
 
 #[tokio::test]
 async fn test_friend_request_lifecycle() {
-    let server = TestServer::spawn().await;
+    let server = TestServer::spawn_without_rate_limit().await;
     let client = Client::new();
 
     // 1. Setup Alice
@@ -140,7 +141,67 @@ async fn test_friend_request_lifecycle() {
         friends
             .friends
             .iter()
-            .any(|f| f.username == "bob" && f.status == "confirmed")
+            .any(|f| f.username == "bob" && f.name == "Display bob" && f.status == "confirmed")
+    );
+
+    // 5b. Bob updates his display name via PATCH /identities/me/name and Alice sees it
+    let update_req = indidus_relay_proto::signaling::UpdateIdentityNameRequest {
+        name: "Robert Bob".to_string(),
+    };
+    let mut update_buf = Vec::new();
+    update_req.encode(&mut update_buf).unwrap();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signature = generate_signature(
+        &*bob_key.to_seed_bytes(),
+        "PATCH",
+        "/identities/me/name",
+        timestamp,
+        &update_buf,
+    );
+    let resp = client
+        .patch(server.url("/identities/me/name"))
+        .header("X-Identity", "bob")
+        .header("X-Public-Key", &bob_pk_hex)
+        .header("X-Timestamp", timestamp.to_string())
+        .header("X-Signature", signature)
+        .header("Content-Type", "application/x-protobuf")
+        .body(update_buf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signature = generate_signature(
+        &*alice_key.to_seed_bytes(),
+        "GET",
+        "/friends",
+        timestamp,
+        &[],
+    );
+    let resp = client
+        .get(server.url("/friends"))
+        .header("X-Identity", "alice")
+        .header("X-Public-Key", &alice_pk_hex)
+        .header("X-Timestamp", timestamp.to_string())
+        .header("X-Signature", signature)
+        .header("Accept", "application/x-protobuf")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let friends = FriendsList::decode(resp.bytes().await.unwrap()).unwrap();
+    assert!(
+        friends
+            .friends
+            .iter()
+            .any(|f| f.username == "bob" && f.name == "Robert Bob")
     );
 
     // 6. Alice removes Bob

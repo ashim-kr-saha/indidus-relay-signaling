@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 3. Register Identity
     let reg_req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Example {}", username),
         root_public_key: public_key_hex.clone(),
         pow_nonce,
     };

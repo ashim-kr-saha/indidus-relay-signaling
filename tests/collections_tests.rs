@@ -24,6 +24,7 @@ async fn register_user(
 
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: pk_hex.clone(),
         pow_nonce: pow,
     };
@@ -195,6 +196,8 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let list = CollectionInvitesList::decode(resp.bytes().await.unwrap()).unwrap();
     assert_eq!(list.invites.len(), 1);
     assert_eq!(list.invites[0].id, invite_id);
+    assert_eq!(list.invites[0].inviter_username, "alice_col");
+    assert_eq!(list.invites[0].inviter_name, "Display alice_col");
     assert_eq!(list.invites[0].role, "member");
 
     let accept_path = format!("/collections/invites/{invite_id}/accept");
@@ -236,6 +239,18 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     assert_eq!(resp.status(), StatusCode::OK);
     let members = CollectionMembersList::decode(resp.bytes().await.unwrap()).unwrap();
     assert_eq!(members.members.len(), 2);
+    assert!(
+        members
+            .members
+            .iter()
+            .any(|m| m.username == "alice_col" && m.name == "Display alice_col")
+    );
+    assert!(
+        members
+            .members
+            .iter()
+            .any(|m| m.username == "bob_col" && m.name == "Display bob_col")
+    );
 
     // 5. Alice pushes epoch=1 snapshot; tampered signature & mismatched signer_vk must be rejected (Finding 1B)
     let snap_path = format!("/collections/{col_id}/snapshot");

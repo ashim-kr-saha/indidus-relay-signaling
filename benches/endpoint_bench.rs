@@ -102,6 +102,7 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
 
             let req = RegisterIdentityRequest {
                 username: username.clone(),
+                name: format!("Bench {}", username),
                 root_public_key: pk_hex,
                 pow_nonce,
             };
@@ -129,6 +130,7 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
 
         let req = RegisterIdentityRequest {
             username: username.to_string(),
+            name: format!("Bench {}", username),
             root_public_key: pk_hex,
             pow_nonce: pow,
         };

@@ -94,6 +94,7 @@ pub async fn list_collection_invites(
             id: i.id,
             collection_id: i.collection_id,
             inviter_username: i.inviter_username,
+            inviter_name: i.inviter_name,
             status: i.status,
             created_at: i.created_at,
             role: i.role,
@@ -169,6 +170,7 @@ pub async fn list_collection_members(
         .map(|m| CollectionMemberResponse {
             user_id: m.user_id,
             username: m.username,
+            name: m.name,
             role: m.role,
             joined_at: m.joined_at,
         })

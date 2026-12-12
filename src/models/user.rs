@@ -49,6 +49,7 @@ pub struct AuditLogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FriendResponse {
     pub username: String,
+    pub name: String,
     pub status: String,
     pub last_active: Option<String>,
 }
@@ -65,6 +66,7 @@ pub struct CollectionInviteResponse {
     pub id: String,
     pub collection_id: String,
     pub inviter_username: String,
+    pub inviter_name: String,
     pub status: String,
     pub created_at: String,
     pub role: String,
@@ -76,6 +78,7 @@ pub struct CollectionInviteResponse {
 pub struct CollectionMemberResponse {
     pub user_id: String,
     pub username: String,
+    pub name: String,
     pub role: String,
     pub joined_at: String,
 }

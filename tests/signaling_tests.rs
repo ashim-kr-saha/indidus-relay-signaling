@@ -24,6 +24,7 @@ async fn test_mailbox_and_signaling() {
     let mut alice_reg_buf = Vec::new();
     RegisterIdentityRequest {
         username: "alice".to_string(),
+        name: "Alice".to_string(),
         root_public_key: alice_pk_hex.clone(),
         pow_nonce: alice_pow,
     }
@@ -47,6 +48,7 @@ async fn test_mailbox_and_signaling() {
     let mut bob_reg_buf = Vec::new();
     RegisterIdentityRequest {
         username: "bob".to_string(),
+        name: "Bob".to_string(),
         root_public_key: bob_pk_hex.clone(),
         pow_nonce: bob_pow,
     }

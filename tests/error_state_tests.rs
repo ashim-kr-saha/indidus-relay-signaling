@@ -20,6 +20,7 @@ async fn test_invalid_pow_rejection() {
     // Send a wrong nonce (0 is unlikely to work for difficulty 2)
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: public_key_hex,
         pow_nonce: 0,
     };
@@ -54,6 +55,7 @@ async fn test_expired_share_retrieval() {
 
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: public_key_hex.clone(),
         pow_nonce,
     };

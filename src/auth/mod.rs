@@ -10,7 +10,10 @@ use axum::{
     response::IntoResponse,
 };
 use chrono::Utc;
-use indidus_relay_proto::signaling::{RegisterIdentityRequest, RegisterIdentityResponse};
+use indidus_relay_proto::signaling::{
+    RegisterIdentityRequest, RegisterIdentityResponse, UpdateIdentityNameRequest,
+};
+use prost::Message;
 use sha2::{Digest, Sha512};
 use std::sync::Arc;
 
@@ -55,14 +58,58 @@ pub async fn register_identity(
         ))
     })?;
 
+    let trimmed_name = payload.name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.chars().count() > 64
+        || trimmed_name.chars().any(char::is_control)
+    {
+        return Err(Error::BadRequest(
+            "Name must be 1-64 valid characters".to_string(),
+        ));
+    }
+
     let username = payload.username.clone();
+    let name = trimmed_name.to_string();
     let pk = public_key_bytes.clone();
     let identity_id = state
-        .db_call(move |db| db.create_identity_with_primary_device(&username, &pk))
+        .db_call(move |db| db.create_identity_with_primary_device(&username, &name, &pk))
         .await?;
 
     let response = RegisterIdentityResponse { id: identity_id };
     Ok((StatusCode::CREATED, Protobuf(response)))
+}
+
+pub async fn update_identity_name(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse> {
+    let identity_id =
+        authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body).await?;
+
+    let payload = UpdateIdentityNameRequest::decode(body)
+        .map_err(|e| Error::BadRequest(e.to_string()))?;
+    let trimmed_name = payload.name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.chars().count() > 64
+        || trimmed_name.chars().any(char::is_control)
+    {
+        return Err(Error::BadRequest(
+            "Name must be 1-64 valid characters".to_string(),
+        ));
+    }
+
+    let name = trimmed_name.to_string();
+    let updated = state
+        .db_call(move |db| db.update_identity_name(&identity_id, &name))
+        .await?;
+    if !updated {
+        return Err(Error::NotFound);
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(serde::Deserialize)]

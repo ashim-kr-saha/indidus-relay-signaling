@@ -23,6 +23,7 @@ async fn test_full_lifecycle_v4() {
 
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: public_key_hex.clone(),
         pow_nonce,
     };

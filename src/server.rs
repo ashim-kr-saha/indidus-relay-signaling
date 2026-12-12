@@ -164,6 +164,11 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
+                "/identities/me/name",
+                axum::routing::patch(crate::auth::update_identity_name)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
                 "/devices",
                 post(crate::devices::register_device)
                     .get(crate::devices::list_devices)
@@ -221,6 +226,10 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 post(crate::auth::verify_identity_key),
             )
             .route("/register", post(crate::auth::register_identity))
+            .route(
+                "/identities/me/name",
+                axum::routing::patch(crate::auth::update_identity_name),
+            )
             .route(
                 "/devices",
                 post(crate::devices::register_device).get(crate::devices::list_devices),

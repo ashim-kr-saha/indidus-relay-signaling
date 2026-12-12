@@ -19,6 +19,7 @@ async fn register_user(
 
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("User {}", username),
         root_public_key: pk_hex.clone(),
         pow_nonce: pow,
     };

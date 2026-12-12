@@ -83,6 +83,11 @@ message RegisterIdentityRequest {
     string username = 1;
     string root_public_key = 2;
     uint64 pow_nonce = 3;
+    string name = 4;
+}
+
+message UpdateIdentityNameRequest {
+    string name = 1;
 }
 
 message RegisterIdentityResponse {
@@ -120,6 +125,7 @@ message CollectionInviteResponse {
     string role = 6;
     bytes invite_ticket_blob = 7;
     optional bytes acceptance_blob = 8;
+    string inviter_name = 9;
 }
 
 message AcceptCollectionInviteRequest {
@@ -131,6 +137,7 @@ message CollectionMemberResponse {
     string username = 2;
     string role = 3;
     string joined_at = 4;
+    string name = 5;
 }
 
 message CollectionInvitesList {
@@ -164,6 +171,7 @@ message FriendResponse {
     string username = 1;
     string status = 2;
     optional string last_active = 3;
+    string name = 4;
 }
 
 message FriendsList {

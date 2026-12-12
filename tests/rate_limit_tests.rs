@@ -23,6 +23,7 @@ async fn test_registration_rate_limiting() {
 
         let req = RegisterIdentityRequest {
             username: unique_username,
+            name: "Rate Limit User".to_string(),
             root_public_key: public_key_hex.clone(),
             pow_nonce,
         };

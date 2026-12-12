@@ -23,6 +23,7 @@ async fn test_registration_and_device_management() {
     // 3. Register
     let req = RegisterIdentityRequest {
         username: username.to_string(),
+        name: format!("Display {}", username),
         root_public_key: public_key_hex.clone(),
         pow_nonce,
     };
@@ -75,6 +76,7 @@ async fn test_bad_pow_rejection() {
 
     let req = RegisterIdentityRequest {
         username: "bot".to_string(),
+        name: "Bot User".to_string(),
         root_public_key: public_key_hex,
         pow_nonce: 0, // Wrong nonce
     };
