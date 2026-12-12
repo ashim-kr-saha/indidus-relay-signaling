@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use crypto::HybridSigningKey;
 use indidus_relay_signaling::auth::validate_request_signature;

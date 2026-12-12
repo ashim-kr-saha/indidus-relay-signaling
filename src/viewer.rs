@@ -34,12 +34,15 @@ async fn serve_asset(path: String) -> impl IntoResponse {
                 builder = builder.header(header::CACHE_CONTROL, "no-cache");
             }
 
-            builder.body(Body::from(content.data)).unwrap()
+            builder.body(Body::from(content.data)).unwrap_or_else(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to build response",
+                )
+                    .into_response()
+            })
         }
-        None => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("404 Not Found"))
-            .unwrap(),
+        None => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
     }
 }
 

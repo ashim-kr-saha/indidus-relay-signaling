@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use rayon::iter::IntoParallelIterator;
 use rayon::prelude::*;

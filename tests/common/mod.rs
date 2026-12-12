@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use indidus_relay_signaling::{Config, server::run_with_listener};
 use std::net::SocketAddr;
 use tempfile::NamedTempFile;
@@ -10,6 +12,7 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    #[allow(dead_code)]
     pub async fn spawn() -> Self {
         let temp_db = NamedTempFile::new().unwrap();
         let db_path = temp_db.path().to_str().unwrap().to_string();

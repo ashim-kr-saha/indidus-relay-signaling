@@ -55,7 +55,10 @@ pub async fn push_stream(
 
                 let response = MailboxResponse { messages: entries };
                 let mut buf = Vec::new();
-                response.encode(&mut buf).unwrap();
+                if let Err(e) = response.encode(&mut buf) {
+                    tracing::error!("Failed to encode mailbox push response: {e}");
+                    return None;
+                }
                 let b64 = BASE64_STANDARD.encode(buf);
 
                 let event = Event::default().data(b64).event("mailbox_update");

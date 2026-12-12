@@ -98,16 +98,6 @@ impl AppState {
 }
 
 pub fn create_app(state: Arc<AppState>) -> Router {
-    // Rate limiting configuration: 1 request every 2 seconds (30/min) per IP
-    let _governor_config = Arc::new(
-        GovernorConfigBuilder::default()
-            .key_extractor(PeerIpKeyExtractor)
-            .per_second(1)
-            .burst_size(5)
-            .finish()
-            .unwrap(),
-    );
-
     let mut router = Router::new()
         .route("/health", get(health_check))
         .route(
@@ -142,16 +132,22 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/pkg/{*path}", get(viewer::static_handler))
         .route("/metrics", get(metrics_handler));
 
-    if state.config.rate_limit.enabled {
-        let governor_config = Arc::new(
-            GovernorConfigBuilder::default()
-                .key_extractor(PeerIpKeyExtractor)
-                .per_second(state.config.rate_limit.requests_per_second as u64)
-                .burst_size(state.config.rate_limit.burst_size)
-                .finish()
-                .unwrap(),
-        );
+    let governor_config = if state.config.rate_limit.enabled {
+        let cfg = GovernorConfigBuilder::default()
+            .key_extractor(PeerIpKeyExtractor)
+            .per_second(state.config.rate_limit.requests_per_second as u64)
+            .burst_size(state.config.rate_limit.burst_size)
+            .finish()
+            .map(Arc::new);
+        if cfg.is_none() {
+            tracing::warn!("Rate limit configuration invalid; skipping rate-limiting layers");
+        }
+        cfg
+    } else {
+        None
+    };
 
+    if let Some(governor_config) = governor_config {
         router = router
             .route(
                 "/identities/verify-key",

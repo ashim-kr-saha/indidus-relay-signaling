@@ -106,7 +106,7 @@ pub async fn revoke_share(
         .await?
         .ok_or_else(|| Error::NotFound)?;
 
-    if share.owner_identity_id.is_none() || share.owner_identity_id.unwrap() != identity_id {
+    if share.owner_identity_id.as_deref() != Some(identity_id.as_str()) {
         return Err(Error::Auth(
             "Not authorized to revoke this share".to_string(),
         ));

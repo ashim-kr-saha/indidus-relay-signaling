@@ -17,8 +17,6 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace", "fs", "request-id"] }
-axum-extra = { version = "0.12", features = ["typed-header"] }
-headers = "0.4"
 futures = "0.3"
 
 # Database
@@ -57,7 +55,6 @@ serde_json = "1.0"
 # Logging and metrics
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-arc-swap = "1.7"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
 
@@ -78,16 +75,15 @@ async-trait = "0.1"
 lazy_static = "1.5"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "serde"] }
-fs2 = "0.4"
 secrecy = { version = "0.10", features = ["serde"] }
 zeroize = { version = "1.7", features = ["serde"] }
 dashmap = "6.0"
 mini-moka = "0.10"
 mimalloc = { version = "0.1", default-features = false }
-rayon = "1.10"
 async-recursion = "1.1.1"
 
 [dev-dependencies]
+rayon = "1.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "blocking", "rustls"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "x509-parser", "aws_lc_rs"] }
 tokio = { version = "1.0", features = ["full", "test-util"] }
@@ -116,3 +112,6 @@ harness = false
 [[bench]]
 name = "endpoint_bench"
 harness = false
+
+[lints]
+workspace = true

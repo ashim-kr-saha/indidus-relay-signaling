@@ -89,8 +89,8 @@ pub async fn update_identity_name(
     let identity_id =
         authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body).await?;
 
-    let payload = UpdateIdentityNameRequest::decode(body)
-        .map_err(|e| Error::BadRequest(e.to_string()))?;
+    let payload =
+        UpdateIdentityNameRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
     let trimmed_name = payload.name.trim();
     if trimmed_name.is_empty()
         || trimmed_name.chars().count() > 64
