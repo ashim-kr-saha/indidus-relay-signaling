@@ -76,9 +76,10 @@ pub async fn get_mailbox(
 
     let d_id = device_id.clone();
     let messages = state
-        .db_call(move |db| db.get_and_clear_mailbox(&d_id))
+        .db_call(move |db| db.peek_mailbox_messages(&d_id))
         .await?;
 
+    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
     let entries = messages
         .into_iter()
         .map(|m| MailboxEntry {
@@ -89,5 +90,11 @@ pub async fn get_mailbox(
         .collect();
 
     let response = MailboxResponse { messages: entries };
+    if !ids.is_empty() {
+        let d_id_del = device_id.clone();
+        state
+            .db_call(move |db| db.delete_mailbox_messages(&d_id_del, &ids))
+            .await?;
+    }
     Ok(Protobuf(response))
 }

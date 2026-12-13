@@ -14,7 +14,21 @@ use indidus_relay_proto::signaling::{
 };
 use prost::Message as _;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+pub struct OutboundFrame {
+    pub msg: SignalingMessage,
+    pub delivered: Option<oneshot::Sender<bool>>,
+}
+
+impl OutboundFrame {
+    fn fire_and_forget(msg: SignalingMessage) -> Self {
+        Self {
+            msg,
+            delivered: None,
+        }
+    }
+}
 
 pub async fn signaling_handler(
     ws: WebSocketUpgrade,
@@ -26,15 +40,19 @@ pub async fn signaling_handler(
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<SignalingMessage>(100);
+    let (tx, mut rx) = mpsc::channel::<OutboundFrame>(100);
 
-    // Send task
+    // Send task: encode, send, and flush before signaling delivery confirmation
     let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        while let Some(frame) = rx.recv().await {
             let mut buf = Vec::new();
-            if msg.encode(&mut buf).is_ok()
-                && sender.send(Message::Binary(buf.into())).await.is_err()
-            {
+            let ok = frame.msg.encode(&mut buf).is_ok()
+                && sender.send(Message::Binary(buf.into())).await.is_ok()
+                && sender.flush().await.is_ok();
+            if let Some(ack) = frame.delivered {
+                let _ = ack.send(ok);
+            }
+            if !ok {
                 break;
             }
         }
@@ -72,7 +90,7 @@ const MAX_BATCH_ITEMS: usize = 64;
 async fn handle_signaling_message(
     state: &Arc<AppState>,
     content: Content,
-    tx: &mpsc::Sender<SignalingMessage>,
+    tx: &mpsc::Sender<OutboundFrame>,
     current_device_id: &mut Option<String>,
     batch_depth: u8,
 ) {
@@ -86,11 +104,11 @@ async fn handle_signaling_message(
                 .unwrap_or(50_000);
             if state.peers.len() >= max_peers && !state.peers.contains_key(&init.device_id) {
                 let _ = tx
-                    .send(SignalingMessage {
+                    .send(OutboundFrame::fire_and_forget(SignalingMessage {
                         content: Some(Content::ErrorMessage(ErrorMessage {
                             message: "Server at maximum capacity. Please retry later.".to_string(),
                         })),
-                    })
+                    }))
                     .await;
                 return;
             }
@@ -108,11 +126,11 @@ async fn handle_signaling_message(
                             init.device_id
                         );
                         let _ = tx
-                            .send(SignalingMessage {
+                            .send(OutboundFrame::fire_and_forget(SignalingMessage {
                                 content: Some(Content::ErrorMessage(ErrorMessage {
                                     message: "Server busy. Please backoff and retry.".to_string(),
                                 })),
-                            })
+                            }))
                             .await;
                         return;
                     }
@@ -123,11 +141,11 @@ async fn handle_signaling_message(
                 Ok(Some(d)) => d,
                 _ => {
                     let _ = tx
-                        .send(SignalingMessage {
+                        .send(OutboundFrame::fire_and_forget(SignalingMessage {
                             content: Some(Content::ErrorMessage(ErrorMessage {
                                 message: "Device not recognized".to_string(),
                             })),
-                        })
+                        }))
                         .await;
                     return;
                 }
@@ -135,11 +153,11 @@ async fn handle_signaling_message(
 
             if device.user_id != init.identity_id {
                 let _ = tx
-                    .send(SignalingMessage {
+                    .send(OutboundFrame::fire_and_forget(SignalingMessage {
                         content: Some(Content::ErrorMessage(ErrorMessage {
                             message: "Identity mismatch".to_string(),
                         })),
-                    })
+                    }))
                     .await;
                 return;
             }
@@ -193,20 +211,22 @@ async fn handle_signaling_message(
                 tracing::info!("Device {} registered for signaling", init.device_id);
 
                 let _ = tx
-                    .send(SignalingMessage {
+                    .send(OutboundFrame::fire_and_forget(SignalingMessage {
                         content: Some(Content::InitSuccess(InitSuccess {})),
-                    })
+                    }))
                     .await;
 
                 let state_clone = Arc::clone(state);
                 let d_id = init.device_id.clone();
                 let tx_clone = tx.clone();
                 tokio::spawn(async move {
+                    let d_id_peek = d_id.clone();
                     if let Ok(messages) = state_clone
-                        .db_call(move |db| db.get_and_clear_mailbox(&d_id))
+                        .db_call(move |db| db.peek_mailbox_messages(&d_id_peek))
                         .await
                         && !messages.is_empty()
                     {
+                        let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                         let batch = messages
                             .into_iter()
                             .map(|msg| SignalingMessage {
@@ -216,22 +236,40 @@ async fn handle_signaling_message(
                             })
                             .collect();
 
-                        let _ = tx_clone
-                            .send(SignalingMessage {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        let frame = OutboundFrame {
+                            msg: SignalingMessage {
                                 content: Some(Content::Batch(
                                     indidus_relay_proto::signaling::Batch { messages: batch },
                                 )),
-                            })
-                            .await;
+                            },
+                            delivered: Some(ack_tx),
+                        };
+
+                        if tx_clone.send(frame).await.is_ok()
+                            && matches!(ack_rx.await, Ok(true))
+                        {
+                            if let Err(e) = state_clone
+                                .db_call(move |db| db.delete_mailbox_messages(&d_id, &ids))
+                                .await
+                            {
+                                tracing::error!("Failed to delete delivered mailbox messages: {e}");
+                            }
+                        } else {
+                            tracing::warn!(
+                                "Mailbox drain failed before WebSocket flush for {}; preserving messages",
+                                d_id
+                            );
+                        }
                     }
                 });
             } else {
                 let _ = tx
-                    .send(SignalingMessage {
+                    .send(OutboundFrame::fire_and_forget(SignalingMessage {
                         content: Some(Content::ErrorMessage(ErrorMessage {
                             message: "Invalid signature or device key".to_string(),
                         })),
-                    })
+                    }))
                     .await;
             }
         }
@@ -313,11 +351,11 @@ async fn handle_signaling_message(
         Content::Batch(batch) => {
             if batch_depth >= 1 || batch.messages.len() > MAX_BATCH_ITEMS {
                 let _ = tx
-                    .send(SignalingMessage {
+                    .send(OutboundFrame::fire_and_forget(SignalingMessage {
                         content: Some(Content::ErrorMessage(ErrorMessage {
                             message: "Batch nesting or size limit exceeded".to_string(),
                         })),
-                    })
+                    }))
                     .await;
                 return;
             }
@@ -341,20 +379,103 @@ async fn handle_signaling_message(
 pub async fn route_message(state: &Arc<AppState>, target_id: &str, msg: SignalingMessage) {
     let tx = state.peers.get(target_id).map(|r| r.value().clone());
 
-    if let Some(tx) = tx {
-        let _ = tx.send(msg).await;
+    let fallback_msg = if let Some(tx) = tx {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let frame = OutboundFrame {
+            msg: msg.clone(),
+            delivered: Some(ack_tx),
+        };
+        match tx.send(frame).await {
+            Ok(()) if matches!(ack_rx.await, Ok(true)) => None,
+            Ok(()) => {
+                tracing::warn!(
+                    "Peer {} socket closed before flush; falling back to mailbox",
+                    target_id
+                );
+                state
+                    .peers
+                    .remove_if(target_id, |_, active| active.same_channel(&tx));
+                Some(msg)
+            }
+            Err(send_err) => {
+                tracing::warn!(
+                    "Peer {} channel closed during route_message; falling back to mailbox",
+                    target_id
+                );
+                state
+                    .peers
+                    .remove_if(target_id, |_, active| active.same_channel(&tx));
+                Some(send_err.0.msg)
+            }
+        }
     } else {
         tracing::warn!(
             "Target device {} not found for signaling, enqueuing to mailbox",
             target_id
         );
+        Some(msg)
+    };
+
+    if let Some(msg_to_store) = fallback_msg {
         let mut payload = Vec::new();
-        if msg.encode(&mut payload).is_ok() {
-            let state_clone = Arc::clone(state);
-            let t_id = target_id.to_string();
-            let _ = state_clone
-                .db_call(move |db| db.enqueue_mailbox_message(&t_id, &payload))
-                .await;
+        if let Err(e) = msg_to_store.encode(&mut payload) {
+            tracing::error!("Failed to encode signaling message for mailbox: {e}");
+            return;
         }
+        let state_clone = Arc::clone(state);
+        let t_id = target_id.to_string();
+        if let Err(e) = state_clone
+            .db_call(move |db| db.enqueue_mailbox_message(&t_id, &payload))
+            .await
+        {
+            tracing::error!("Failed to enqueue mailbox message for {}: {e}", target_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn test_route_message_falls_back_to_mailbox_when_peer_channel_closed() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.database.path = tmp.path().to_string_lossy().to_string();
+        let state = Arc::new(AppState::new(cfg).unwrap());
+
+        state
+            .db
+            .create_identity_with_primary_device("bob", "Bob", b"pk_bob")
+            .unwrap();
+        let device_id: String = {
+            let db_clone = state.db.clone();
+            // Peek via peek_mailbox_messages isn't enough; query device via register or direct sqlite
+            let conn = rusqlite::Connection::open(tmp.path()).unwrap();
+            let id: String = conn
+                .query_row("SELECT id FROM devices LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            drop(db_clone);
+            id
+        };
+
+        // Insert a closed sender channel for the target peer
+        let (tx, rx) = mpsc::channel::<OutboundFrame>(1);
+        drop(rx);
+        state.peers.insert(device_id.clone(), tx);
+
+        let msg = SignalingMessage {
+            content: Some(Content::Offer(Offer {
+                target_device_id: device_id.clone(),
+                sdp: "v=0".to_string(),
+                from_device_id: Some("sender-1".to_string()),
+            })),
+        };
+        route_message(&state, &device_id, msg).await;
+
+        assert!(!state.peers.contains_key(&device_id));
+        let queued = state.db.peek_mailbox_messages(&device_id).unwrap();
+        assert_eq!(queued.len(), 1);
     }
 }

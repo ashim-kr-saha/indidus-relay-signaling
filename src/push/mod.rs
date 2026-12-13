@@ -40,10 +40,11 @@ pub async fn push_stream(
         loop {
             let d_id = device_id.clone();
             if let Ok(messages) = state
-                .db_call(move |db| db.get_and_clear_mailbox(&d_id))
+                .db_call(move |db| db.peek_mailbox_messages(&d_id))
                 .await
                 && !messages.is_empty()
             {
+                let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
                 let entries = messages
                     .into_iter()
                     .map(|m| MailboxEntry {
@@ -58,6 +59,13 @@ pub async fn push_stream(
                 if let Err(e) = response.encode(&mut buf) {
                     tracing::error!("Failed to encode mailbox push response: {e}");
                     return None;
+                }
+                let d_id_del = device_id.clone();
+                if let Err(e) = state
+                    .db_call(move |db| db.delete_mailbox_messages(&d_id_del, &ids))
+                    .await
+                {
+                    tracing::error!("Failed to delete pushed mailbox messages: {e}");
                 }
                 let b64 = BASE64_STANDARD.encode(buf);
 

@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use indidus_relay_signaling::{Config, server::run_with_listener};
 use std::net::SocketAddr;
@@ -12,7 +12,6 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    #[allow(dead_code)]
     pub async fn spawn() -> Self {
         let temp_db = NamedTempFile::new().unwrap();
         let db_path = temp_db.path().to_str().unwrap().to_string();
@@ -27,7 +26,6 @@ impl TestServer {
     }
 
     /// Spawn a test server with rate limiting disabled for multi-step functional suites.
-    #[allow(dead_code)]
     pub async fn spawn_without_rate_limit() -> Self {
         let temp_db = NamedTempFile::new().unwrap();
         let db_path = temp_db.path().to_str().unwrap().to_string();
@@ -43,7 +41,6 @@ impl TestServer {
     }
 
     /// Spawn a test server with `gate.mtls_required = true`.
-    #[allow(dead_code)]
     pub async fn spawn_with_gate() -> Self {
         let temp_db = NamedTempFile::new().unwrap();
         let db_path = temp_db.path().to_str().unwrap().to_string();
@@ -59,7 +56,6 @@ impl TestServer {
     }
 
     /// Spawn a test server with `registration_difficulty = 0` (PoW disabled).
-    #[allow(dead_code)]
     pub async fn spawn_with_no_pow() -> Self {
         let temp_db = NamedTempFile::new().unwrap();
         let db_path = temp_db.path().to_str().unwrap().to_string();
@@ -96,13 +92,11 @@ impl TestServer {
         format!("http://127.0.0.1:{}{}", self.addr.port(), path)
     }
 
-    #[allow(dead_code)]
     pub fn https_url(&self, path: &str) -> String {
         format!("https://127.0.0.1:{}{}", self.addr.port(), path)
     }
 
     /// Spawn a PQ-TLS/mTLS test server (`X25519MLKEM768` + `ML-DSA-87` CA/client cert).
-    #[allow(dead_code)]
     pub async fn spawn_with_pq_mtls(client_cn: &str) -> PqMtlsTestHarness {
         use rcgen::{
             BasicConstraints, CertificateParams, DistinguishedName, DnType,
@@ -176,13 +170,11 @@ impl TestServer {
         }
     }
 
-    #[allow(dead_code)]
     pub fn ws_url(&self) -> String {
         format!("ws://127.0.0.1:{}/ws", self.addr.port())
     }
 }
 
-#[allow(dead_code)]
 pub struct PqMtlsTestHarness {
     pub server: TestServer,
     pub ca_cert_pem: Vec<u8>,
@@ -206,7 +198,6 @@ pub fn solve_pow(username: &str, difficulty: u32) -> u64 {
     }
 }
 
-#[allow(dead_code)]
 pub fn generate_signature(
     private_key_bytes: &[u8],
     method: &str,

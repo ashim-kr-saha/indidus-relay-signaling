@@ -29,7 +29,7 @@ pub struct TlsVerifiedClientCert(pub Option<VerifiedClientCertInfo>);
 pub struct AppState {
     pub config: Config,
     pub db: Db,
-    pub peers: DashMap<String, mpsc::Sender<indidus_relay_proto::signaling::SignalingMessage>>,
+    pub peers: DashMap<String, mpsc::Sender<crate::signaling::OutboundFrame>>,
     pub pairing_sessions: mini_moka::sync::Cache<String, (Vec<u8>, Option<Vec<u8>>)>,
     /// Bounded TTL replay cache preventing request & WS_INIT signature replay within the ±60s window.
     pub replay_cache: mini_moka::sync::Cache<String, ()>,

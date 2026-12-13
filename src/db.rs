@@ -12,6 +12,22 @@ use tracing::info;
 
 pub type DbPool = Pool<SqliteConnectionManager>;
 
+#[derive(Debug)]
+struct SqliteConnectionCustomizer;
+
+impl r2d2::CustomizeConnection<rusqlite::Connection, rusqlite::Error> for SqliteConnectionCustomizer {
+    fn on_acquire(&self, conn: &mut rusqlite::Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(
+            "
+            PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            ",
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct ShareData {
     pub payload: Vec<u8>,
@@ -39,6 +55,7 @@ impl Db {
         let manager = SqliteConnectionManager::file(path);
         let pool = Pool::builder()
             .max_size(50) // High-concurrency support
+            .connection_customizer(Box::new(SqliteConnectionCustomizer))
             .build(manager)?;
         let identity_cache = Cache::builder()
             .max_capacity(1000)
@@ -59,7 +76,7 @@ impl Db {
 
     fn init_schema(&self) -> anyhow::Result<()> {
         info!("Initializing database schema...");
-        let conn = self.pool.get()?;
+        let mut conn = self.pool.get()?;
 
         // Performance optimizations for SQLite
         conn.execute_batch(
@@ -174,9 +191,45 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_devices_identity ON devices(identity_id);
         ",
         )?;
-        // Backfill columns for existing local databases
-        let _ = conn.execute("ALTER TABLE devices ADD COLUMN node_id TEXT", []);
-        let _ = conn.execute("ALTER TABLE friends ADD COLUMN initiator_id TEXT", []);
+
+        const LATEST_RELAY_SCHEMA_VERSION: i32 = 1;
+        let current_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current_version < LATEST_RELAY_SCHEMA_VERSION {
+            if let Some(db_path) = conn.path()
+                && !db_path.is_empty()
+                && Path::new(db_path).exists()
+                && std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0) > 0
+            {
+                let bak_path = format!("{db_path}.schema_v{current_version}.bak");
+                let _ = std::fs::remove_file(&bak_path);
+                conn.execute("VACUUM INTO ?1", [&bak_path])?;
+            }
+
+            let tx = conn.transaction()?;
+            for (table_name, col_name, alter_stmt) in [
+                (
+                    "devices",
+                    "node_id",
+                    "ALTER TABLE devices ADD COLUMN node_id TEXT",
+                ),
+                (
+                    "friends",
+                    "initiator_id",
+                    "ALTER TABLE friends ADD COLUMN initiator_id TEXT",
+                ),
+            ] {
+                let exists: i64 = tx.query_row(
+                    &format!("SELECT count(*) FROM pragma_table_info('{table_name}') WHERE name = ?1"),
+                    [col_name],
+                    |row| row.get(0),
+                )?;
+                if exists == 0 {
+                    tx.execute(alter_stmt, [])?;
+                }
+            }
+            tx.pragma_update(None, "user_version", LATEST_RELAY_SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
 
         info!("Database schema initialized successfully.");
         Ok(())
@@ -627,36 +680,42 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_and_clear_mailbox(&self, device_id: &str) -> anyhow::Result<Vec<MailboxMessage>> {
+    pub fn peek_mailbox_messages(&self, device_id: &str) -> anyhow::Result<Vec<MailboxMessage>> {
+        let conn = self.pool.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, payload, created_at FROM mailbox WHERE target_device_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([device_id], |row| {
+            Ok(MailboxMessage {
+                id: row.get(0)?,
+                payload: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+
+        let mut msgs = Vec::new();
+        for msg in rows {
+            msgs.push(msg?);
+        }
+        Ok(msgs)
+    }
+
+    pub fn delete_mailbox_messages(&self, device_id: &str, ids: &[String]) -> anyhow::Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
-
-        let messages = {
-            let mut stmt = tx.prepare("SELECT id, payload, created_at FROM mailbox WHERE target_device_id = ?1 ORDER BY created_at ASC")?;
-            let rows = stmt.query_map([device_id], |row| {
-                Ok(MailboxMessage {
-                    id: row.get(0)?,
-                    payload: row.get(1)?,
-                    created_at: row.get(2)?,
-                })
-            })?;
-
-            let mut msgs = Vec::new();
-            for msg in rows {
-                msgs.push(msg?);
+        let mut deleted = 0usize;
+        {
+            let mut stmt =
+                tx.prepare("DELETE FROM mailbox WHERE target_device_id = ?1 AND id = ?2")?;
+            for id in ids {
+                deleted += stmt.execute([device_id, id.as_str()])?;
             }
-            msgs
-        };
-
-        if !messages.is_empty() {
-            tx.execute(
-                "DELETE FROM mailbox WHERE target_device_id = ?1",
-                [device_id],
-            )?;
         }
-
         tx.commit()?;
-        Ok(messages)
+        Ok(deleted)
     }
 
     // --- Shared Collection Operations ---
@@ -1291,5 +1350,61 @@ impl Db {
         let conn = self.pool.get()?;
         conn.execute("DELETE FROM shares WHERE id = ?1", [id])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_customizer_applies_pragmas_to_all_connections() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+
+        let c1 = db.pool.get().unwrap();
+        let c2 = db.pool.get().unwrap();
+        for conn in [&c1, &c2] {
+            let fk: i64 = conn
+                .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+                .unwrap();
+            let timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fk, 1);
+            assert_eq!(timeout, 5000);
+        }
+    }
+
+    #[test]
+    fn test_peek_mailbox_preserves_until_explicit_delete() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = Db::open(tmp.path()).unwrap();
+        db.create_identity_with_primary_device("alice", "Alice", b"pk_alice")
+            .unwrap();
+        let devices = db
+            .pool
+            .get()
+            .unwrap()
+            .query_row("SELECT id FROM devices LIMIT 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap();
+
+        db.enqueue_mailbox_message(&devices, b"msg-1").unwrap();
+        db.enqueue_mailbox_message(&devices, b"msg-2").unwrap();
+
+        let peeked = db.peek_mailbox_messages(&devices).unwrap();
+        assert_eq!(peeked.len(), 2);
+
+        // Peeking again without delete must preserve both messages
+        assert_eq!(db.peek_mailbox_messages(&devices).unwrap().len(), 2);
+
+        // Delete only the first message
+        db.delete_mailbox_messages(&devices, &[peeked[0].id.clone()])
+            .unwrap();
+        let remaining = db.peek_mailbox_messages(&devices).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].payload, b"msg-2");
     }
 }
