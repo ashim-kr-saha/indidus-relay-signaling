@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, solve_pow};
+use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
-use indidus_relay_proto::signaling::{FriendRequest, FriendsList, RegisterIdentityRequest};
+use indidus_relay_proto::signaling::{FriendRequest, FriendsList};
 use prost::Message;
 use reqwest::{Client, StatusCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,19 +18,8 @@ async fn register_user(
     let pk_hex = hex::encode(sk.verifying_key().as_bytes());
     let pow = solve_pow(username, difficulty);
 
-    let req = RegisterIdentityRequest {
-        username: username.to_string(),
-        name: format!("Display {}", username),
-        root_public_key: pk_hex.clone(),
-        pow_nonce: pow,
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    client
-        .post(url)
-        .header("Content-Type", "application/x-protobuf")
-        .body(buf)
+    let req = make_register_req(username, &pk_hex, pow, &format!("dev-{username}"));
+    signed_register_request(client, url, &sk, &req)
         .send()
         .await
         .unwrap();
@@ -43,7 +32,7 @@ async fn test_friend_request_lifecycle() {
     let client = Client::new();
 
     // 1. Setup Alice
-    let (alice_pk_hex, alice_key) = register_user(
+    let (_alice_pk_hex, alice_key) = register_user(
         &client,
         &server.url("/register"),
         "alice",
@@ -52,7 +41,7 @@ async fn test_friend_request_lifecycle() {
     .await;
 
     // 2. Setup Bob
-    let (bob_pk_hex, bob_key) = register_user(
+    let (_bob_pk_hex, bob_key) = register_user(
         &client,
         &server.url("/register"),
         "bob",
@@ -82,8 +71,7 @@ async fn test_friend_request_lifecycle() {
 
     let resp = client
         .post(server.url("/friends"))
-        .header("X-Identity", "alice")
-        .header("X-Public-Key", &alice_pk_hex)
+        .header("X-Device-Id", "dev-alice")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("Content-Type", "application/x-protobuf")
@@ -103,8 +91,7 @@ async fn test_friend_request_lifecycle() {
 
     let resp = client
         .post(server.url(path))
-        .header("X-Identity", "bob")
-        .header("X-Public-Key", &bob_pk_hex)
+        .header("X-Device-Id", "dev-bob")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .send()
@@ -127,8 +114,7 @@ async fn test_friend_request_lifecycle() {
 
     let resp = client
         .get(server.url("/friends"))
-        .header("X-Identity", "alice")
-        .header("X-Public-Key", &alice_pk_hex)
+        .header("X-Device-Id", "dev-alice")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("Accept", "application/x-protobuf")
@@ -165,8 +151,7 @@ async fn test_friend_request_lifecycle() {
     );
     let resp = client
         .patch(server.url("/identities/me/name"))
-        .header("X-Identity", "bob")
-        .header("X-Public-Key", &bob_pk_hex)
+        .header("X-Device-Id", "dev-bob")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("Content-Type", "application/x-protobuf")
@@ -189,8 +174,7 @@ async fn test_friend_request_lifecycle() {
     );
     let resp = client
         .get(server.url("/friends"))
-        .header("X-Identity", "alice")
-        .header("X-Public-Key", &alice_pk_hex)
+        .header("X-Device-Id", "dev-alice")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("Accept", "application/x-protobuf")
@@ -216,8 +200,7 @@ async fn test_friend_request_lifecycle() {
 
     let resp = client
         .delete(server.url(path))
-        .header("X-Identity", "alice")
-        .header("X-Public-Key", &alice_pk_hex)
+        .header("X-Device-Id", "dev-alice")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .send()
@@ -239,8 +222,7 @@ async fn test_friend_request_lifecycle() {
     );
     let resp = client
         .get(server.url("/friends"))
-        .header("X-Identity", "alice")
-        .header("X-Public-Key", &alice_pk_hex)
+        .header("X-Device-Id", "dev-alice")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("Accept", "application/x-protobuf")

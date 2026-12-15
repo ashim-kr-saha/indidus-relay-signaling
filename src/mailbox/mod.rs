@@ -1,5 +1,10 @@
-use crate::{Error, Result, proto::Protobuf, server::AppState};
+use crate::{
+    Error, Result,
+    proto::Protobuf,
+    server::{AppState, TlsVerifiedClientCert},
+};
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -11,6 +16,7 @@ use std::sync::Arc;
 
 pub async fn enqueue_message(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
@@ -21,9 +27,17 @@ pub async fn enqueue_message(
             "Mailbox message too large (max 1MB)".to_string(),
         ));
     }
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let payload =
         MailboxEnqueueRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -51,26 +65,26 @@ pub async fn enqueue_message(
 
 pub async fn get_mailbox(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(device_id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        true,
+    )
+    .await?;
 
-    let d_id_check = device_id.clone();
-    let owner_matches = state
-        .db_call(move |db| {
-            Ok(db
-                .get_device_by_id(&d_id_check)?
-                .is_some_and(|d| d.user_id == identity_id))
-        })
-        .await?;
-    if !owner_matches {
+    if auth.device_id != device_id {
         return Err(Error::Auth(
-            "Not authorized to access this device mailbox".to_string(),
+            "Not authorized to access another device mailbox".to_string(),
         ));
     }
 
@@ -93,7 +107,7 @@ pub async fn get_mailbox(
     if !ids.is_empty() {
         let d_id_del = device_id.clone();
         state
-            .db_call(move |db| db.delete_mailbox_messages(&d_id_del, &ids))
+            .db_call(move |db| db.delete_non_wipe_mailbox_messages(&d_id_del, &ids))
             .await?;
     }
     Ok(Protobuf(response))

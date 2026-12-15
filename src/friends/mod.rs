@@ -1,5 +1,10 @@
-use crate::{Error, Result, proto::Protobuf, server::AppState};
+use crate::{
+    Error, Result,
+    proto::Protobuf,
+    server::{AppState, TlsVerifiedClientCert},
+};
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -11,14 +16,23 @@ use std::sync::Arc;
 
 pub async fn send_friend_request(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let payload = FriendRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
 
@@ -45,13 +59,22 @@ pub async fn send_friend_request(
 
 pub async fn list_friends(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let id = identity_id.clone();
     let friends = state.db_call(move |db| db.get_friends(&id)).await?;
@@ -71,14 +94,23 @@ pub async fn list_friends(
 
 pub async fn accept_friend_request(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(friend_username): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let f_id = state
         .db_call(move |db| db.get_identity_id_by_username(&friend_username))
@@ -95,14 +127,23 @@ pub async fn accept_friend_request(
 
 pub async fn remove_friend(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(friend_username): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let f_id = state
         .db_call(move |db| db.get_identity_id_by_username(&friend_username))
@@ -119,14 +160,23 @@ pub async fn remove_friend(
 
 pub async fn block_friend(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(friend_username): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let f_id = state
         .db_call(move |db| db.get_identity_id_by_username(&friend_username))

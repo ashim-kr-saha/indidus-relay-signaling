@@ -51,6 +51,7 @@ base64 = "0.22"
 hmac = "0.13"
 sha1 = "0.11"
 serde_json = "1.0"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # Logging and metrics
 tracing = "0.1"

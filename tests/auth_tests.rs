@@ -1,10 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, solve_pow};
+use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
-use indidus_relay_proto::signaling::RegisterIdentityRequest;
-use prost::Message;
 use reqwest::{Client, StatusCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,19 +21,9 @@ async fn test_registration_and_device_management() {
     let pow_nonce = solve_pow(username, server.config.auth.registration_difficulty);
 
     // 3. Register
-    let req = RegisterIdentityRequest {
-        username: username.to_string(),
-        name: format!("Display {}", username),
-        root_public_key: public_key_hex.clone(),
-        pow_nonce,
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    let resp = client
-        .post(server.url("/register"))
-        .header("Content-Type", "application/x-protobuf")
-        .body(buf)
+    let device_id = format!("dev-{username}");
+    let req = make_register_req(username, &public_key_hex, pow_nonce, &device_id);
+    let resp = signed_register_request(&client, &server.url("/register"), &signing_key, &req)
         .send()
         .await
         .unwrap();
@@ -57,8 +45,7 @@ async fn test_registration_and_device_management() {
 
     let resp = client
         .get(server.url("/devices"))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", &device_id)
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .send()
@@ -76,19 +63,8 @@ async fn test_bad_pow_rejection() {
     let signing_key = HybridSigningKey::generate();
     let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
-    let req = RegisterIdentityRequest {
-        username: "bot".to_string(),
-        name: "Bot User".to_string(),
-        root_public_key: public_key_hex,
-        pow_nonce: 0, // Wrong nonce
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    let resp = client
-        .post(server.url("/register"))
-        .header("Content-Type", "application/x-protobuf")
-        .body(buf)
+    let req = make_register_req("bot", &public_key_hex, 0, "dev-bot");
+    let resp = signed_register_request(&client, &server.url("/register"), &signing_key, &req)
         .send()
         .await
         .unwrap();

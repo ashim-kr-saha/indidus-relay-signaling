@@ -1,5 +1,10 @@
-use crate::{Error, Result, proto::Protobuf, server::AppState};
+use crate::{
+    Error, Result,
+    proto::Protobuf,
+    server::{AppState, TlsVerifiedClientCert},
+};
 use axum::{
+    Extension,
     extract::State,
     http::{HeaderMap, Method, Uri},
     response::IntoResponse,
@@ -15,13 +20,22 @@ type HmacSha1 = Hmac<Sha1>;
 
 pub async fn get_turn_credentials(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     // TURN REST API implementation (Time-Limited Credentials)
     // See: https://tools.ietf.org/html/draft-uberti-behave-turn-rest-00

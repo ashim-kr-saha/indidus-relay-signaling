@@ -16,6 +16,15 @@ pub enum Error {
     #[error("Auth error: {0}")]
     Auth(String),
 
+    #[error("Device revoked: {0}")]
+    DeviceRevoked(String),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
+    #[error("Too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 
@@ -31,6 +40,9 @@ impl IntoResponse for Error {
         let (status, error_message) = match self {
             Error::Db(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             Error::Auth(e) => (StatusCode::UNAUTHORIZED, e),
+            Error::DeviceRevoked(e) => (StatusCode::FORBIDDEN, e),
+            Error::Conflict(e) => (StatusCode::CONFLICT, e),
+            Error::TooManyRequests(e) => (StatusCode::TOO_MANY_REQUESTS, e),
             Error::Internal(e) => (StatusCode::INTERNAL_SERVER_ERROR, e),
             Error::NotFound => (StatusCode::NOT_FOUND, "Not found".to_string()),
             Error::BadRequest(e) => (StatusCode::BAD_REQUEST, e),

@@ -19,6 +19,18 @@ pub struct Session {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityRecord {
+    pub id: String,
+    pub username: String,
+    pub name: String,
+    pub root_public_key: Vec<u8>,
+    pub revocation_authority_pk: Option<Vec<u8>>,
+    pub recovery_authority_pk: Option<Vec<u8>>,
+    pub sss_recovery_pk: Option<Vec<u8>>,
+    pub revocation_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
     pub user_id: String,
@@ -26,6 +38,12 @@ pub struct Device {
     pub name: Option<String>,
     pub last_active: DateTime<Utc>,
     pub protocol_version: u32,
+    pub node_id: Option<String>,
+    pub status: String,
+    pub wipe_stage: u32,
+    pub added_at: String,
+    pub revoked_at: Option<String>,
+    pub wipe_acked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +54,11 @@ pub struct DeviceResponse {
     pub last_active: String,
     pub protocol_version: u32,
     pub node_id: Option<String>,
+    pub status: String,
+    pub wipe_stage: u32,
+    pub added_at: String,
+    pub revoked_at: Option<String>,
+    pub wipe_acked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

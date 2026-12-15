@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, solve_pow};
+use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
-use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use prost::Message;
 use reqwest::{Client, StatusCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,23 +18,13 @@ async fn register_user(
     let pk_hex = hex::encode(sk.verifying_key().as_bytes());
     let pow = solve_pow(username, difficulty);
 
-    let req = RegisterIdentityRequest {
-        username: username.to_string(),
-        name: format!("User {}", username),
-        root_public_key: pk_hex.clone(),
-        pow_nonce: pow,
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    client
-        .post(url)
-        .header("Content-Type", "application/x-protobuf")
-        .body(buf)
+    let device_id = format!("dev-{username}");
+    let req = make_register_req(username, &pk_hex, pow, &device_id);
+    signed_register_request(client, url, &sk, &req)
         .send()
         .await
         .unwrap();
-    (pk_hex, sk)
+    (device_id, sk)
 }
 
 #[tokio::test]
@@ -69,8 +58,7 @@ async fn test_relay_blob_storage() {
 
     let resp = client
         .post(server.url("/shares"))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", &public_key_hex)
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("X-Share-TTL", "3600")
@@ -143,8 +131,7 @@ async fn test_relay_revocation() {
 
     let resp = client
         .post(server.url("/shares"))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", &public_key_hex)
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .body(payload)
@@ -172,8 +159,7 @@ async fn test_relay_revocation() {
 
     let resp = client
         .delete(server.url(&path))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", &public_key_hex)
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .send()

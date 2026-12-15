@@ -1,36 +1,25 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, solve_pow};
+use common::{TestServer, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
-use indidus_relay_proto::signaling::RegisterIdentityRequest;
-use prost::Message;
 use reqwest::{Client, StatusCode};
 
 async fn register_proto(
     client: &Client,
     url: &str,
     username: &str,
-    pk_hex: &str,
+    signing_key: &HybridSigningKey,
     pow: u64,
     gate_header: Option<&str>,
 ) -> reqwest::Response {
-    let req = RegisterIdentityRequest {
-        username: username.to_string(),
-        name: format!("Display {}", username),
-        root_public_key: pk_hex.to_string(),
-        pow_nonce: pow,
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    let mut builder = client
-        .post(url)
-        .header("Content-Type", "application/x-protobuf");
+    let pk_hex = hex::encode(signing_key.verifying_key().as_bytes());
+    let req = make_register_req(username, &pk_hex, pow, &format!("dev-{username}"));
+    let mut builder = signed_register_request(client, url, signing_key, &req);
     if let Some(h) = gate_header {
         builder = builder.header("X-Client-Cert-Verified", h);
     }
-    builder.body(buf).send().await.unwrap()
+    builder.send().await.unwrap()
 }
 
 /// When `gate.mtls_required = false` (default), registration works
@@ -42,15 +31,13 @@ async fn test_registration_gate_disabled() {
     let username = "gate_off_user";
 
     let signing_key = HybridSigningKey::generate();
-    let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
-
     let pow_nonce = solve_pow(username, server.config.auth.registration_difficulty);
 
     let resp = register_proto(
         &client,
         &server.url("/register"),
         username,
-        &public_key_hex,
+        &signing_key,
         pow_nonce,
         None,
     )
@@ -69,14 +56,13 @@ async fn test_registration_gate_enabled_no_cert_and_spoofed_header_rejected() {
     for (idx, spoof_hdr) in [None, Some("true"), Some("True")].into_iter().enumerate() {
         let username = format!("gate_on_rejected_{}", idx);
         let signing_key = HybridSigningKey::generate();
-        let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
         let pow_nonce = solve_pow(&username, server.config.auth.registration_difficulty);
 
         let resp = register_proto(
             &client,
             &server.url("/register"),
             &username,
-            &public_key_hex,
+            &signing_key,
             pow_nonce,
             spoof_hdr,
         )
@@ -103,7 +89,6 @@ async fn test_registration_pq_mtls_real_cert_and_subject_binding() {
         .unwrap();
 
     let sk = HybridSigningKey::generate();
-    let pk_hex = hex::encode(sk.verifying_key().as_bytes());
     let pow = solve_pow(
         "gate_pq_user",
         harness.server.config.auth.registration_difficulty,
@@ -112,7 +97,7 @@ async fn test_registration_pq_mtls_real_cert_and_subject_binding() {
         &mtls_client,
         &harness.server.https_url("/register"),
         "gate_pq_user",
-        &pk_hex,
+        &sk,
         pow,
         None,
     )
@@ -125,7 +110,6 @@ async fn test_registration_pq_mtls_real_cert_and_subject_binding() {
 
     // 2. Subject binding: registering another username with gate_pq_user's cert is rejected
     let sk_other = HybridSigningKey::generate();
-    let pk_other_hex = hex::encode(sk_other.verifying_key().as_bytes());
     let pow_other = solve_pow(
         "impersonated_user",
         harness.server.config.auth.registration_difficulty,
@@ -134,7 +118,7 @@ async fn test_registration_pq_mtls_real_cert_and_subject_binding() {
         &mtls_client,
         &harness.server.https_url("/register"),
         "impersonated_user",
-        &pk_other_hex,
+        &sk_other,
         pow_other,
         None,
     )
@@ -147,7 +131,6 @@ async fn test_registration_pq_mtls_real_cert_and_subject_binding() {
         .build()
         .unwrap();
     let sk_nocert = HybridSigningKey::generate();
-    let pk_nocert_hex = hex::encode(sk_nocert.verifying_key().as_bytes());
     let pow_nocert = solve_pow(
         "anon_tls_user",
         harness.server.config.auth.registration_difficulty,
@@ -156,7 +139,7 @@ async fn test_registration_pq_mtls_real_cert_and_subject_binding() {
         &no_cert_client,
         &harness.server.https_url("/register"),
         "anon_tls_user",
-        &pk_nocert_hex,
+        &sk_nocert,
         pow_nocert,
         Some("true"),
     )
@@ -173,14 +156,13 @@ async fn test_registration_pow_disabled() {
     let username = "no_pow_user";
 
     let signing_key = HybridSigningKey::generate();
-    let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
 
     // Send pow_nonce = 0 (wrong nonce) — should still succeed because difficulty = 0
     let resp = register_proto(
         &client,
         &server.url("/register"),
         username,
-        &public_key_hex,
+        &signing_key,
         0,
         None,
     )

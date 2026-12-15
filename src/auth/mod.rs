@@ -1,32 +1,49 @@
 use crate::{
     Error, Result,
+    db::IdentityRegistrationResult,
     proto::Protobuf,
     server::{AppState, TlsVerifiedClientCert},
 };
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::State,
     http::{HeaderMap, Method, StatusCode, Uri},
     response::IntoResponse,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use indidus_relay_proto::signaling::{
-    RegisterIdentityRequest, RegisterIdentityResponse, UpdateIdentityNameRequest,
+    RegisterIdentityRequest, RegisterIdentityResponse, RegisterSssKeyRequest,
+    RotateRevocationKeyRequest, UpdateIdentityNameRequest,
 };
 use prost::Message;
 use sha2::{Digest, Sha512};
 use std::sync::Arc;
 
+pub fn parse_request_timestamp(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        return Ok(ts);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp());
+    }
+    Err(Error::BadRequest("Invalid timestamp".to_string()))
+}
+
 pub async fn register_identity(
     State(state): State<Arc<AppState>>,
     Extension(client_cert): Extension<TlsVerifiedClientCert>,
-    _headers: HeaderMap,
-    _method: Method,
-    _uri: Uri,
-    Protobuf(payload): Protobuf<RegisterIdentityRequest>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
 ) -> Result<impl IntoResponse> {
+    let payload =
+        RegisterIdentityRequest::decode(body.as_ref()).map_err(|e| Error::BadRequest(e.to_string()))?;
     // 0. Verify native TLS mTLS client certificate (ML-DSA-87 via WebPkiClientVerifier).
     // Spoofable proxy headers (such as X-Client-Cert-Verified) are intentionally never trusted.
+    let normalized_device_id = payload.device_id.trim();
     if state.config.gate.mtls_required {
         let verified = client_cert.0.ok_or_else(|| {
             Error::Auth("Valid ML-DSA-87 client certificate required for registration".to_string())
@@ -34,6 +51,14 @@ pub async fn register_identity(
         if verified.common_name.as_deref() != Some(payload.username.as_str()) {
             return Err(Error::Auth(
                 "mTLS certificate subject does not match registered username".to_string(),
+            ));
+        }
+        if !normalized_device_id.is_empty()
+            && let Some(ref cert_did) = verified.device_id
+            && cert_did != normalized_device_id
+        {
+            return Err(Error::Auth(
+                "mTLS certificate OU does not match device_id".to_string(),
             ));
         }
     }
@@ -47,16 +72,61 @@ pub async fn register_identity(
         )?;
     }
 
-    // 2. Decode and validate Hybrid `Ed25519 + ML-DSA-87` Verifying Key (2,625 bytes)
-    let public_key_bytes = hex::decode(&payload.root_public_key)
+    // 2. Decode and validate Hybrid `Ed25519 + ML-DSA-87` Verifying Keys
+    let root_pk_bytes = hex::decode(&payload.root_public_key)
         .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
-
-    crypto::HybridVerifyingKey::from_bytes(&public_key_bytes).map_err(|e| {
+    crypto::HybridVerifyingKey::from_bytes(&root_pk_bytes).map_err(|e| {
         Error::BadRequest(format!(
             "Invalid hybrid Ed25519+ML-DSA-87 root public key: {}",
             e
         ))
     })?;
+
+    let device_pk_bytes = if payload.device_public_key.trim().is_empty() {
+        root_pk_bytes.clone()
+    } else {
+        let bytes = hex::decode(payload.device_public_key.trim())
+            .map_err(|_| Error::BadRequest("Invalid device_public_key hex".to_string()))?;
+        crypto::HybridVerifyingKey::from_bytes(&bytes)
+            .map_err(|e| Error::BadRequest(format!("Invalid device_public_key: {}", e)))?;
+        bytes
+    };
+
+    let rev_pk_bytes = if payload.revocation_authority_pk.trim().is_empty() {
+        return Err(Error::BadRequest(
+            "revocation_authority_pk is required".to_string(),
+        ));
+    } else {
+        let bytes = hex::decode(payload.revocation_authority_pk.trim())
+            .map_err(|_| Error::BadRequest("Invalid revocation_authority_pk hex".to_string()))?;
+        crypto::HybridVerifyingKey::from_bytes(&bytes)
+            .map_err(|e| Error::BadRequest(format!("Invalid revocation_authority_pk: {}", e)))?;
+        bytes
+    };
+
+    let rec_pk_bytes = if payload.recovery_authority_pk.trim().is_empty() {
+        return Err(Error::BadRequest(
+            "recovery_authority_pk is required".to_string(),
+        ));
+    } else {
+        let bytes = hex::decode(payload.recovery_authority_pk.trim())
+            .map_err(|_| Error::BadRequest("Invalid recovery_authority_pk hex".to_string()))?;
+        crypto::HybridVerifyingKey::from_bytes(&bytes)
+            .map_err(|e| Error::BadRequest(format!("Invalid recovery_authority_pk: {}", e)))?;
+        bytes
+    };
+
+    let sss_pk_bytes = if let Some(ref sss_hex) = payload.sss_recovery_pk
+        && !sss_hex.trim().is_empty()
+    {
+        let bytes = hex::decode(sss_hex.trim())
+            .map_err(|_| Error::BadRequest("Invalid sss_recovery_pk hex".to_string()))?;
+        crypto::HybridVerifyingKey::from_bytes(&bytes)
+            .map_err(|e| Error::BadRequest(format!("Invalid sss_recovery_pk: {}", e)))?;
+        Some(bytes)
+    } else {
+        None
+    };
 
     let trimmed_name = payload.name.trim();
     if trimmed_name.is_empty()
@@ -68,26 +138,86 @@ pub async fn register_identity(
         ));
     }
 
+    // 3. Verify Proof-of-Possession of the registered device public key
+    let ts_hdr = headers
+        .get("X-Timestamp")
+        .and_then(|h| h.to_str().ok())
+        .ok_or_else(|| Error::Auth("Missing X-Timestamp proof-of-possession header".to_string()))?;
+    let sig_hdr = headers
+        .get("X-Signature")
+        .and_then(|h| h.to_str().ok())
+        .ok_or_else(|| Error::Auth("Missing X-Signature proof-of-possession header".to_string()))?;
+    validate_request_signature(
+        &device_pk_bytes,
+        method.as_str(),
+        uri.path(),
+        ts_hdr,
+        &body,
+        sig_hdr,
+    )?;
+
     let username = payload.username.clone();
     let name = trimmed_name.to_string();
-    let pk = public_key_bytes.clone();
-    let identity_id = state
-        .db_call(move |db| db.create_identity_with_primary_device(&username, &name, &pk))
+    let device_id_arg = normalized_device_id.to_string();
+    let device_name = payload.device_name.clone();
+    let node_id = payload.node_id.clone();
+    let revocation_epoch = payload.revocation_epoch.max(1);
+    let result = state
+        .db_call(move |db| {
+            db.create_identity_with_device(
+                &username,
+                &name,
+                &root_pk_bytes,
+                &device_id_arg,
+                &device_pk_bytes,
+                device_name.as_deref(),
+                node_id.as_deref(),
+                &rev_pk_bytes,
+                &rec_pk_bytes,
+                sss_pk_bytes.as_deref(),
+                revocation_epoch,
+            )
+        })
         .await?;
 
-    let response = RegisterIdentityResponse { id: identity_id };
+    let (identity_id, issued_device_id) = match result {
+        IdentityRegistrationResult::Created {
+            identity_id,
+            device_id,
+        } => (identity_id, device_id),
+        IdentityRegistrationResult::UsernameConflict => {
+            return Err(Error::Conflict(
+                "Username already registered".to_string(),
+            ));
+        }
+    };
+
+    let response = RegisterIdentityResponse {
+        id: identity_id,
+        device_id: issued_device_id,
+    };
     Ok((StatusCode::CREATED, Protobuf(response)))
 }
 
 pub async fn update_identity_name(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body).await?;
+    let auth = authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let payload =
         UpdateIdentityNameRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -116,23 +246,24 @@ pub async fn update_identity_name(
 pub struct VerifyKeyRequest {
     pub username: String,
     pub public_key: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 #[derive(serde::Serialize)]
 pub struct VerifyKeyResponse {
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_role: Option<String>,
+    pub device_revoked: bool,
 }
 
-/// Verifies whether `public_key` matches the stored root identity public key for `username`.
-///
-/// Used by `indidus-gate` during `/ca/recover`. Requires `X-Internal-Secret` when configured
-/// (or always when TLS is enabled), and otherwise restricts unconfigured access to local loopback.
-pub async fn verify_identity_key(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+pub fn verify_internal_secret(
+    state: &AppState,
+    headers: &HeaderMap,
     remote: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
-    Json(req): Json<VerifyKeyRequest>,
-) -> Result<Json<VerifyKeyResponse>> {
+    endpoint: &str,
+) -> Result<()> {
     if let Some(expected_secret) = state.config.gate.internal_api_secret.as_deref() {
         let provided = headers
             .get("X-Internal-Secret")
@@ -147,10 +278,23 @@ pub async fn verify_identity_key(
         || !remote
             .is_some_and(|Extension(axum::extract::ConnectInfo(addr))| addr.ip().is_loopback())
     {
-        return Err(Error::Auth(
-            "Internal API secret is required for /identities/verify-key".to_string(),
-        ));
+        return Err(Error::Auth(format!(
+            "Internal API secret is required for {endpoint}"
+        )));
     }
+    Ok(())
+}
+
+/// Verifies whether `public_key` matches one of the stored recovery/revocation authority keys
+/// (`revocation_authority_pk`, `recovery_authority_pk`, or `sss_recovery_pk`).
+/// Never falls back to `root_public_key`.
+pub async fn verify_identity_key(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    Json(req): Json<VerifyKeyRequest>,
+) -> Result<Json<VerifyKeyResponse>> {
+    verify_internal_secret(&state, &headers, remote, "/identities/verify-key")?;
 
     let pk_bytes = hex::decode(&req.public_key)
         .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
@@ -158,15 +302,215 @@ pub async fn verify_identity_key(
         .map_err(|e| Error::BadRequest(format!("Invalid hybrid public key: {}", e)))?;
 
     let username = req.username.clone();
-    let stored = state
-        .db_call(move |db| db.get_identity_by_username(&username))
+    let device_id_opt = req
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let (stored, device_revoked) = state
+        .db_call(move |db| {
+            let rec = db.get_identity_record_by_username(&username)?;
+            let revoked = match (&rec, &device_id_opt) {
+                (Some(r), Some(did)) => db.is_device_revoked_or_conflicting(&r.id, did)?,
+                _ => false,
+            };
+            Ok((rec, revoked))
+        })
         .await?;
 
-    let verified = stored
-        .map(|(_, root_pk)| crypto::constant_time_eq(&root_pk, &pk_bytes))
-        .unwrap_or(false);
+    let mut key_role = None;
+    if let Some(rec) = stored {
+        if rec
+            .revocation_authority_pk
+            .as_deref()
+            .is_some_and(|pk| crypto::constant_time_eq(pk, &pk_bytes))
+        {
+            key_role = Some("revocation_key".to_string());
+        } else if rec
+            .recovery_authority_pk
+            .as_deref()
+            .is_some_and(|pk| crypto::constant_time_eq(pk, &pk_bytes))
+        {
+            key_role = Some("recovery_key".to_string());
+        } else if rec
+            .sss_recovery_pk
+            .as_deref()
+            .is_some_and(|pk| crypto::constant_time_eq(pk, &pk_bytes))
+        {
+            key_role = Some("sss_key".to_string());
+        }
+    }
 
-    Ok(Json(VerifyKeyResponse { verified }))
+    Ok(Json(VerifyKeyResponse {
+        verified: key_role.is_some() && !device_revoked,
+        key_role,
+        device_revoked,
+    }))
+}
+
+pub async fn rotate_revocation_key(
+    State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse> {
+    let auth = authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+
+    let payload =
+        RotateRevocationKeyRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
+
+    let ts = parse_request_timestamp(&payload.timestamp)?;
+    let now = Utc::now().timestamp();
+    if (i128::from(now) - i128::from(ts)).abs() > 60 {
+        return Err(Error::Auth("Rotation request expired".to_string()));
+    }
+
+    let id_lookup = auth.identity_id.clone();
+    let rec = state
+        .db_call(move |db| db.get_identity_record_by_id(&id_lookup))
+        .await?
+        .ok_or(Error::NotFound)?;
+
+    if payload.old_epoch != rec.revocation_epoch
+        || payload.new_epoch != payload.old_epoch.saturating_add(1)
+    {
+        return Err(Error::Conflict("Stale revocation epoch".to_string()));
+    }
+
+    let old_rev_pk = rec
+        .revocation_authority_pk
+        .ok_or_else(|| Error::BadRequest("Identity has no revocation authority key".to_string()))?;
+    let signer_pk = match payload.signer_type.as_str() {
+        "revocation_key" => old_rev_pk.clone(),
+        "recovery_key" => rec.recovery_authority_pk.ok_or_else(|| {
+            Error::BadRequest("Identity has no recovery authority key".to_string())
+        })?,
+        "sss_key" => rec
+            .sss_recovery_pk
+            .ok_or_else(|| Error::BadRequest("Identity has no SSS recovery key".to_string()))?,
+        _ => {
+            return Err(Error::BadRequest("Unsupported signer_type".to_string()));
+        }
+    };
+
+    let new_rev_pk_bytes = hex::decode(payload.new_revocation_authority_pk.trim())
+        .map_err(|_| Error::BadRequest("Invalid new_revocation_authority_pk hex".to_string()))?;
+    crypto::HybridVerifyingKey::from_bytes(&new_rev_pk_bytes)
+        .map_err(|e| Error::BadRequest(format!("Invalid new_revocation_authority_pk: {e}")))?;
+
+    let sig_bytes = hex::decode(payload.signature.trim())
+        .map_err(|_| Error::BadRequest("Invalid signature hex".to_string()))?;
+    let canonical = format!(
+        "REV_KEY_ROT|{}|{}|{}|{}|{}|{}|{}|{}",
+        payload.user_id,
+        payload.old_epoch,
+        payload.new_epoch,
+        hex::encode(&old_rev_pk),
+        payload.new_revocation_authority_pk.trim(),
+        payload.new_rev_salt_hex.trim(),
+        payload.signer_type,
+        payload.timestamp
+    );
+    if !verify_signature(&canonical, &signer_pk, &sig_bytes) {
+        return Err(Error::Auth(
+            "Invalid revocation rotation signature".to_string(),
+        ));
+    }
+
+    let identity_id = auth.identity_id;
+    let old_epoch = payload.old_epoch;
+    let new_epoch = payload.new_epoch;
+    let rotated = state
+        .db_call(move |db| {
+            db.rotate_revocation_key(&identity_id, old_epoch, new_epoch, &new_rev_pk_bytes)
+        })
+        .await?;
+    if !rotated {
+        return Err(Error::Conflict("Stale revocation epoch".to_string()));
+    }
+
+    Ok(StatusCode::OK)
+}
+
+pub async fn register_sss_key(
+    State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse> {
+    let auth = authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+
+    let payload =
+        RegisterSssKeyRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
+
+    let ts = parse_request_timestamp(&payload.timestamp)?;
+    let now = Utc::now().timestamp();
+    if (i128::from(now) - i128::from(ts)).abs() > 60 {
+        return Err(Error::Auth("Request expired".to_string()));
+    }
+
+    let id_lookup = auth.identity_id.clone();
+    let rec = state
+        .db_call(move |db| db.get_identity_record_by_id(&id_lookup))
+        .await?
+        .ok_or(Error::NotFound)?;
+
+    if payload.epoch != rec.revocation_epoch {
+        return Err(Error::Conflict("Stale revocation epoch".to_string()));
+    }
+    let rev_pk = rec
+        .revocation_authority_pk
+        .ok_or_else(|| Error::BadRequest("Identity has no revocation authority key".to_string()))?;
+
+    let sss_pk_bytes = hex::decode(payload.sss_recovery_pk.trim())
+        .map_err(|_| Error::BadRequest("Invalid sss_recovery_pk hex".to_string()))?;
+    crypto::HybridVerifyingKey::from_bytes(&sss_pk_bytes)
+        .map_err(|e| Error::BadRequest(format!("Invalid sss_recovery_pk: {e}")))?;
+
+    let sig_bytes = hex::decode(payload.signature.trim())
+        .map_err(|_| Error::BadRequest("Invalid signature hex".to_string()))?;
+    let canonical = format!(
+        "REGISTER_SSS_KEY|{}|{}|{}|{}",
+        payload.user_id,
+        payload.epoch,
+        payload.sss_recovery_pk.trim(),
+        payload.timestamp
+    );
+    if !verify_signature(&canonical, &rev_pk, &sig_bytes) {
+        return Err(Error::Auth(
+            "Invalid SSS key registration signature".to_string(),
+        ));
+    }
+
+    let identity_id = auth.identity_id;
+    state
+        .db_call(move |db| db.set_sss_recovery_pk(&identity_id, &sss_pk_bytes))
+        .await?;
+
+    Ok(StatusCode::OK)
 }
 
 /// Validates a request signature using `SHA-512` body digest and Hybrid `Ed25519 + ML-DSA-87`.
@@ -220,20 +564,35 @@ pub fn validate_request_signature(
     Ok(())
 }
 
-/// Helper for identity-authenticated endpoints.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedDevice {
+    pub identity_id: String,
+    pub username: String,
+    pub device_id: String,
+    pub status: String,
+}
+
+/// Device-scoped authentication for Relay endpoints.
 ///
-/// Returns identity_id if successful.
-pub async fn authenticate_identity(
+/// Verifies `X-Device-Id`, `X-Timestamp`, `X-Signature` against `devices.public_key`,
+/// enforces `device.status == 'active'` (unless `allow_unacked_revoked && wipe_acked_at.is_none()`),
+/// and verifies native mTLS `CN == username` and `OU == device_id` when mTLS is enabled.
+pub async fn authenticate_device(
     state: &AppState,
+    client_cert: &TlsVerifiedClientCert,
     headers: &HeaderMap,
     method: &str,
     path: &str,
     body: &[u8],
-) -> Result<String> {
-    let identity_id = headers
-        .get("X-Identity")
+    allow_unacked_revoked: bool,
+) -> Result<AuthenticatedDevice> {
+    let device_id = headers
+        .get("X-Device-Id")
         .and_then(|h| h.to_str().ok())
-        .ok_or_else(|| Error::Auth("Missing X-Identity".to_string()))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Auth("Missing X-Device-Id".to_string()))?
+        .to_string();
 
     let timestamp = headers
         .get("X-Timestamp")
@@ -245,18 +604,36 @@ pub async fn authenticate_identity(
         .and_then(|h| h.to_str().ok())
         .ok_or_else(|| Error::Auth("Missing X-Signature".to_string()))?;
 
-    let device_pk_hex = headers
-        .get("X-Public-Key")
-        .and_then(|h| h.to_str().ok())
-        .ok_or_else(|| Error::Auth("Missing X-Public-Key".to_string()))?;
+    let did_lookup = device_id.clone();
+    let (device, identity) = state
+        .db_call(move |db| db.get_device_auth_info(&did_lookup))
+        .await?
+        .ok_or_else(|| Error::Auth("Device not recognized".to_string()))?;
 
-    let device_pk_bytes = hex::decode(device_pk_hex)
-        .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
+    if device.status != "active"
+        && !(allow_unacked_revoked && device.status == "revoked" && device.wipe_acked_at.is_none())
+    {
+        return Err(Error::DeviceRevoked("Device has been revoked".to_string()));
+    }
 
-    // 1. Verify signature
-    validate_request_signature(&device_pk_bytes, method, path, timestamp, body, signature)?;
+    if state.config.tls.enabled && state.config.gate.mtls_required {
+        let verified = client_cert.0.as_ref().ok_or_else(|| {
+            Error::Auth("Valid ML-DSA-87 mTLS client certificate required".to_string())
+        })?;
+        if verified.common_name.as_deref() != Some(identity.username.as_str()) {
+            return Err(Error::Auth(
+                "mTLS certificate CN does not match device account".to_string(),
+            ));
+        }
+        if verified.device_id.as_deref() != Some(device.id.as_str()) {
+            return Err(Error::Auth(
+                "mTLS certificate OU does not match X-Device-Id".to_string(),
+            ));
+        }
+    }
 
-    // 1b. Canonical replay protection on state-mutating requests (decoded signature bytes + context)
+    validate_request_signature(&device.public_key, method, path, timestamp, body, signature)?;
+
     if !matches!(method, "GET" | "HEAD") {
         let sig_bytes =
             hex::decode(signature).map_err(|_| Error::Auth("Invalid signature hex".to_string()))?;
@@ -266,7 +643,7 @@ pub async fn authenticate_identity(
         replay_hasher.update(b"|");
         replay_hasher.update(path.as_bytes());
         replay_hasher.update(b"|");
-        replay_hasher.update(identity_id.as_bytes());
+        replay_hasher.update(device.id.as_bytes());
         replay_hasher.update(b"|");
         replay_hasher.update(&sig_bytes);
         let replay_key = hex::encode(replay_hasher.finalize());
@@ -277,18 +654,19 @@ pub async fn authenticate_identity(
         }
     }
 
-    // 2. Check if device key belongs to identity
-    let pk = device_pk_bytes.clone();
-    let info = state
-        .db_call(move |db| db.get_identity_by_public_key(&pk))
-        .await?
-        .ok_or_else(|| Error::Auth("Device not recognized".to_string()))?;
-
-    if info.username != identity_id {
-        return Err(Error::Auth("Identity mismatch".to_string()));
+    if device.status == "active" {
+        let did_touch = device.id.clone();
+        let _ = state
+            .db_call(move |db| db.touch_device_last_active(&did_touch))
+            .await;
     }
 
-    Ok(info.id)
+    Ok(AuthenticatedDevice {
+        identity_id: identity.id,
+        username: identity.username,
+        device_id: device.id,
+        status: device.status,
+    })
 }
 
 fn verify_pow(username: &str, nonce: u64, difficulty: u32) -> Result<()> {

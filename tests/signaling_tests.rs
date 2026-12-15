@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, solve_pow};
+use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
 use futures::{SinkExt, StreamExt};
 use indidus_relay_proto::signaling::{
-    DeviceListResponse, Init, RegisterIdentityRequest, RegisterIdentityResponse, SignalingMessage,
+    DeviceListResponse, Init, RegisterIdentityResponse, SignalingMessage,
     signaling_message::Content,
 };
 use prost::Message as _;
@@ -23,20 +23,8 @@ async fn test_mailbox_and_signaling() {
     let alice_pk_hex = hex::encode(alice_key.verifying_key().as_bytes());
     let alice_pow = solve_pow("alice", server.config.auth.registration_difficulty);
 
-    let mut alice_reg_buf = Vec::new();
-    RegisterIdentityRequest {
-        username: "alice".to_string(),
-        name: "Alice".to_string(),
-        root_public_key: alice_pk_hex.clone(),
-        pow_nonce: alice_pow,
-    }
-    .encode(&mut alice_reg_buf)
-    .unwrap();
-
-    let resp = client
-        .post(server.url("/register"))
-        .header("Content-Type", "application/x-protobuf")
-        .body(alice_reg_buf)
+    let alice_req = make_register_req("alice", &alice_pk_hex, alice_pow, "dev-alice");
+    let resp = signed_register_request(&client, &server.url("/register"), &alice_key, &alice_req)
         .send()
         .await
         .unwrap();
@@ -47,20 +35,8 @@ async fn test_mailbox_and_signaling() {
     let bob_pk_hex = hex::encode(bob_key.verifying_key().as_bytes());
     let bob_pow = solve_pow("bob", server.config.auth.registration_difficulty);
 
-    let mut bob_reg_buf = Vec::new();
-    RegisterIdentityRequest {
-        username: "bob".to_string(),
-        name: "Bob".to_string(),
-        root_public_key: bob_pk_hex.clone(),
-        pow_nonce: bob_pow,
-    }
-    .encode(&mut bob_reg_buf)
-    .unwrap();
-
-    let resp = client
-        .post(server.url("/register"))
-        .header("Content-Type", "application/x-protobuf")
-        .body(bob_reg_buf)
+    let bob_req = make_register_req("bob", &bob_pk_hex, bob_pow, "dev-bob");
+    let resp = signed_register_request(&client, &server.url("/register"), &bob_key, &bob_req)
         .send()
         .await
         .unwrap();
@@ -79,8 +55,7 @@ async fn test_mailbox_and_signaling() {
         generate_signature(&*bob_key.to_seed_bytes(), "GET", "/devices", timestamp, &[]);
     let resp = client
         .get(server.url("/devices"))
-        .header("X-Identity", "bob")
-        .header("X-Public-Key", &bob_pk_hex)
+        .header("X-Device-Id", "dev-bob")
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .header("Accept", "application/x-protobuf")
@@ -101,9 +76,10 @@ async fn test_mailbox_and_signaling() {
         .unwrap()
         .as_secs();
 
+    let id_hash_hex = hex::encode(crypto::hmac::sha512(bob_identity_id.as_bytes()));
     let msg_to_sign = format!(
-        "WS_INIT:{}:{}:{}",
-        bob_device_id, bob_identity_id, timestamp
+        "WS_INIT|{}|{}|{}",
+        bob_device_id, timestamp, id_hash_hex
     );
     let signature = bob_key.sign(msg_to_sign.as_bytes());
     let sig_hex = hex::encode(signature.as_bytes());
@@ -141,7 +117,6 @@ async fn test_mailbox_and_signaling() {
 
     // 4. Stale (>60s) WS_INIT timestamp and replayed WS_INIT signature must both be rejected
     let stale_ts = timestamp.saturating_sub(120);
-    let id_hash_hex = hex::encode(crypto::hmac::sha512(bob_identity_id.as_bytes()));
     let ffi_msg_stale = format!("WS_INIT|{}|{}|{}", bob_device_id, stale_ts, id_hash_hex);
     let stale_sig = hex::encode(bob_key.sign(ffi_msg_stale.as_bytes()).as_bytes());
     let (mut ws_stale, _) = connect_async(server.ws_url()).await.unwrap();
@@ -173,10 +148,7 @@ async fn test_mailbox_and_signaling() {
     }
 
     // FFI canonical format WS_INIT|{device_id}|{ts}|{sha512(identity_id)} succeeds once and fails replay
-    let ffi_ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let ffi_ts = timestamp + 1;
     let ffi_msg = format!("WS_INIT|{}|{}|{}", bob_device_id, ffi_ts, id_hash_hex);
     let ffi_sig = hex::encode(bob_key.sign(ffi_msg.as_bytes()).as_bytes());
     let mut ffi_buf = Vec::new();

@@ -198,6 +198,28 @@ pub fn solve_pow(username: &str, difficulty: u32) -> u64 {
     }
 }
 
+pub fn make_register_req(
+    username: &str,
+    pk_hex: &str,
+    pow_nonce: u64,
+    device_id: &str,
+) -> indidus_relay_proto::signaling::RegisterIdentityRequest {
+    indidus_relay_proto::signaling::RegisterIdentityRequest {
+        username: username.to_string(),
+        name: format!("Display {}", username),
+        root_public_key: pk_hex.to_string(),
+        pow_nonce,
+        device_id: device_id.to_string(),
+        device_public_key: pk_hex.to_string(),
+        device_name: Some("Test Device".to_string()),
+        node_id: None,
+        revocation_authority_pk: pk_hex.to_string(),
+        recovery_authority_pk: pk_hex.to_string(),
+        sss_recovery_pk: None,
+        revocation_epoch: 1,
+    }
+}
+
 pub fn generate_signature(
     private_key_bytes: &[u8],
     method: &str,
@@ -212,4 +234,25 @@ pub fn generate_signature(
         .expect("Valid 64-byte HybridSigningKey seed required");
     let signature = signing_key.sign(signed_data.as_bytes());
     hex::encode(signature.as_bytes())
+}
+
+pub fn signed_register_request(
+    client: &reqwest::Client,
+    url: &str,
+    signing_key: &crypto::HybridSigningKey,
+    req: &indidus_relay_proto::signaling::RegisterIdentityRequest,
+) -> reqwest::RequestBuilder {
+    let mut buf = Vec::new();
+    prost::Message::encode(req, &mut buf).expect("encode RegisterIdentityRequest");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sig = generate_signature(&*signing_key.to_seed_bytes(), "POST", "/register", ts, &buf);
+    client
+        .post(url)
+        .header("Content-Type", "application/x-protobuf")
+        .header("X-Timestamp", ts.to_string())
+        .header("X-Signature", sig)
+        .body(buf)
 }

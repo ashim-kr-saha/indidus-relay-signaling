@@ -109,10 +109,16 @@ pub struct GateConfig {
     /// When true, registration requires a valid `ML-DSA-87` client certificate verified
     /// natively by `tokio-rustls` `WebPkiClientVerifier` during the TLS handshake.
     pub mtls_required: bool,
-    /// Shared secret authenticating internal Gate -> Signaling requests (`/identities/verify-key`).
+    /// Shared secret authenticating internal Gate <-> Signaling requests (`/identities/verify-key`, `/devices/verify-active`, `/ca/revoke`).
     /// Loaded from `INDIDUS_INTERNAL_API_SECRET` when unset in config.
     #[serde(default)]
     pub internal_api_secret: Option<String>,
+    /// Base URL for `indidus-gate` so `POST /devices/{id}/wipe-ack` can trigger `POST /ca/revoke`.
+    #[serde(default)]
+    pub gate_url: Option<String>,
+    /// Optional PEM path to Gate CA certificate when calling `gate_url` over PQ/private TLS.
+    #[serde(default)]
+    pub gate_ca_cert_path: Option<String>,
 }
 
 impl Config {
@@ -132,6 +138,11 @@ impl Config {
             && !internal_secret.is_empty()
         {
             cfg.gate.internal_api_secret = Some(internal_secret);
+        }
+        if let Ok(gate_url) = std::env::var("INDIDUS_GATE_URL")
+            && !gate_url.is_empty()
+        {
+            cfg.gate.gate_url = Some(gate_url);
         }
         Ok(cfg)
     }

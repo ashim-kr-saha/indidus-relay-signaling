@@ -1,5 +1,10 @@
-use crate::{Error, Result, proto::Protobuf, server::AppState};
+use crate::{
+    Error, Result,
+    proto::Protobuf,
+    server::{AppState, TlsVerifiedClientCert},
+};
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -10,6 +15,7 @@ use std::sync::Arc;
 
 pub async fn upload_share(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
@@ -20,9 +26,17 @@ pub async fn upload_share(
         return Err(Error::BadRequest("Share too large (max 10MB)".to_string()));
     }
 
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let ttl_seconds = headers
         .get("X-Share-TTL")
@@ -62,14 +76,23 @@ pub async fn download_share(
 
 pub async fn acknowledge_share(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let s_id = id.clone();
     let share = state
@@ -91,14 +114,23 @@ pub async fn acknowledge_share(
 
 pub async fn revoke_share(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let s_id = id.clone();
     let share = state

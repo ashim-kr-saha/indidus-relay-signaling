@@ -1,7 +1,11 @@
 use crate::{
-    Error, Result, models::user::CollectionSnapshotRecord, proto::Protobuf, server::AppState,
+    Error, Result,
+    models::user::CollectionSnapshotRecord,
+    proto::Protobuf,
+    server::{AppState, TlsVerifiedClientCert},
 };
 use axum::{
+    Extension,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri},
@@ -48,14 +52,23 @@ fn build_epoch_snapshot_transcript(
 
 pub async fn invite_to_collection(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let inviter_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let inviter_id = auth.identity_id;
 
     let payload =
         CollectionInviteRequest::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -75,13 +88,22 @@ pub async fn invite_to_collection(
 
 pub async fn list_collection_invites(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let id = identity_id.clone();
     let invites = state
@@ -108,15 +130,24 @@ pub async fn list_collection_invites(
 
 pub async fn accept_collection_invite(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(invite_id): Path<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let acceptance_blob = if body.is_empty() {
         Vec::new()
@@ -140,14 +171,23 @@ pub async fn accept_collection_invite(
 
 pub async fn list_collection_members(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(collection_id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let c_id_check = collection_id.clone();
     let id_check = identity_id.clone();
@@ -181,14 +221,23 @@ pub async fn list_collection_members(
 
 pub async fn remove_collection_member(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path((collection_id, target_member)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
-    let caller_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let caller_id = auth.identity_id;
 
     let removed = state
         .db_call(move |db| db.remove_collection_member(&collection_id, &caller_id, &target_member))
@@ -204,15 +253,24 @@ pub async fn remove_collection_member(
 
 pub async fn update_collection_member_role(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path((collection_id, target_member)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let caller_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let caller_id = auth.identity_id;
 
     let payload = UpdateCollectionMemberRoleRequest::decode(body)
         .map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -230,15 +288,24 @@ pub async fn update_collection_member_role(
 
 pub async fn put_collection_snapshot(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(collection_id): Path<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &body)
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &body,
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let payload =
         CollectionEpochSnapshot::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
@@ -319,14 +386,23 @@ pub async fn put_collection_snapshot(
 
 pub async fn get_collection_snapshot(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(collection_id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let row = state
         .db_call(move |db| db.get_collection_snapshot(&identity_id, &collection_id))
@@ -348,14 +424,23 @@ pub async fn get_collection_snapshot(
 
 pub async fn delete_collection_snapshot(
     State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
     headers: HeaderMap,
     method: Method,
     uri: Uri,
     Path(collection_id): Path<String>,
 ) -> Result<impl IntoResponse> {
-    let identity_id =
-        crate::auth::authenticate_identity(&state, &headers, method.as_str(), uri.path(), &[])
-            .await?;
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let identity_id = auth.identity_id;
 
     let deleted = state
         .db_call(move |db| db.delete_collection_snapshot(&identity_id, &collection_id))

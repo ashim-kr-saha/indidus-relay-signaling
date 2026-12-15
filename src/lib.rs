@@ -10,7 +10,6 @@ pub mod mailbox;
 pub mod models;
 pub mod pairing;
 pub mod proto;
-pub mod push;
 pub mod relay;
 pub mod server;
 pub mod signaling;

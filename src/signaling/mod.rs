@@ -9,8 +9,8 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use indidus_relay_proto::signaling::{
-    Answer, Candidate, ErrorMessage, InitSuccess, MailboxPush, Offer, SignalingMessage,
-    signaling_message::Content,
+    Answer, Candidate, ErrorMessage, InitSuccess, MailboxPush, Offer, PeerPresencePush,
+    SignalingMessage, signaling_message::Content,
 };
 use prost::Message as _;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub struct OutboundFrame {
 }
 
 impl OutboundFrame {
-    fn fire_and_forget(msg: SignalingMessage) -> Self {
+    pub(crate) fn fire_and_forget(msg: SignalingMessage) -> Self {
         Self {
             msg,
             delivered: None,
@@ -59,6 +59,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     });
 
     let mut current_device_id: Option<String> = None;
+    let mut current_identity_id: Option<String> = None;
 
     while let Some(Ok(msg)) = receiver.next().await {
         let sig_msg: SignalingMessage = match msg {
@@ -70,15 +71,48 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         };
 
         if let Some(content) = sig_msg.content {
-            handle_signaling_message(&state, content, &tx, &mut current_device_id, 0).await;
+            handle_signaling_message(
+                &state,
+                content,
+                &tx,
+                &mut current_device_id,
+                &mut current_identity_id,
+                0,
+            )
+            .await;
         }
     }
 
     // Cleanup: only remove if this socket is still the active sender for device_id
     if let Some(device_id) = current_device_id {
-        state
+        let removed = state
             .peers
-            .remove_if(&device_id, |_, active_tx| active_tx.same_channel(&tx));
+            .remove_if(&device_id, |_, active_tx| active_tx.same_channel(&tx))
+            .is_some();
+        if removed
+            && let Some(identity_id) = current_identity_id
+            && let Ok(siblings) = state
+                .db_call(move |db| db.get_active_device_ids_by_identity(&identity_id))
+                .await
+        {
+            let push = SignalingMessage {
+                content: Some(Content::PeerPresencePush(PeerPresencePush {
+                    device_id: device_id.clone(),
+                    online: false,
+                    last_active: chrono::Utc::now().to_rfc3339(),
+                    node_id: None,
+                })),
+            };
+            for sibling_id in siblings {
+                if sibling_id != device_id
+                    && let Some(sibling_tx) = state.peers.get(&sibling_id)
+                {
+                    let _ = sibling_tx
+                        .send(OutboundFrame::fire_and_forget(push.clone()))
+                        .await;
+                }
+            }
+        }
         tracing::info!("Device {} disconnected from signaling", device_id);
     }
     send_task.abort();
@@ -92,6 +126,7 @@ async fn handle_signaling_message(
     content: Content,
     tx: &mpsc::Sender<OutboundFrame>,
     current_device_id: &mut Option<String>,
+    current_identity_id: &mut Option<String>,
     batch_depth: u8,
 ) {
     match content {
@@ -151,6 +186,17 @@ async fn handle_signaling_message(
                 }
             };
 
+            if device.status != "active" {
+                let _ = tx
+                    .send(OutboundFrame::fire_and_forget(SignalingMessage {
+                        content: Some(Content::ErrorMessage(ErrorMessage {
+                            message: "DeviceRevoked".to_string(),
+                        })),
+                    }))
+                    .await;
+                return;
+            }
+
             if device.user_id != init.identity_id {
                 let _ = tx
                     .send(OutboundFrame::fire_and_forget(SignalingMessage {
@@ -167,10 +213,6 @@ async fn handle_signaling_message(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let ts_valid = (i128::from(now_ts) - i128::from(init.timestamp)).abs() <= 60;
-            let proto_msg = format!(
-                "WS_INIT:{}:{}:{}",
-                init.device_id, init.identity_id, init.timestamp
-            );
             let id_hash_hex = hex::encode(crypto::hmac::sha512(init.identity_id.as_bytes()));
             let ffi_msg = format!(
                 "WS_INIT|{}|{}|{}",
@@ -184,9 +226,7 @@ async fn handle_signaling_message(
             let sig_verified = match tokio::time::timeout(
                 handshake_timeout,
                 tokio::task::spawn_blocking(move || {
-                    ts_valid
-                        && (crate::auth::verify_signature(&ffi_msg, &pub_key_hex, &sig_bytes)
-                            || crate::auth::verify_signature(&proto_msg, &pub_key_hex, &sig_bytes))
+                    ts_valid && crate::auth::verify_signature(&ffi_msg, &pub_key_hex, &sig_bytes)
                 }),
             )
             .await
@@ -207,6 +247,7 @@ async fn handle_signaling_message(
 
             if sig_verified && state.record_replay_token(&ws_replay_key) {
                 *current_device_id = Some(init.device_id.clone());
+                *current_identity_id = Some(device.user_id.clone());
                 state.peers.insert(init.device_id.clone(), tx.clone());
                 tracing::info!("Device {} registered for signaling", init.device_id);
 
@@ -215,6 +256,36 @@ async fn handle_signaling_message(
                         content: Some(Content::InitSuccess(InitSuccess {})),
                     }))
                     .await;
+
+                // Notify active sibling devices that this peer is now online
+                let state_presence = Arc::clone(state);
+                let did_presence = init.device_id.clone();
+                let iid_presence = device.user_id.clone();
+                let node_id_presence = device.node_id.clone();
+                tokio::spawn(async move {
+                    if let Ok(siblings) = state_presence
+                        .db_call(move |db| db.get_active_device_ids_by_identity(&iid_presence))
+                        .await
+                    {
+                        let push = SignalingMessage {
+                            content: Some(Content::PeerPresencePush(PeerPresencePush {
+                                device_id: did_presence.clone(),
+                                online: true,
+                                last_active: chrono::Utc::now().to_rfc3339(),
+                                node_id: node_id_presence,
+                            })),
+                        };
+                        for sibling_id in siblings {
+                            if sibling_id != did_presence
+                                && let Some(sibling_tx) = state_presence.peers.get(&sibling_id)
+                            {
+                                let _ = sibling_tx
+                                    .send(OutboundFrame::fire_and_forget(push.clone()))
+                                    .await;
+                            }
+                        }
+                    }
+                });
 
                 let state_clone = Arc::clone(state);
                 let d_id = init.device_id.clone();
@@ -246,11 +317,9 @@ async fn handle_signaling_message(
                             delivered: Some(ack_tx),
                         };
 
-                        if tx_clone.send(frame).await.is_ok()
-                            && matches!(ack_rx.await, Ok(true))
-                        {
+                        if tx_clone.send(frame).await.is_ok() && matches!(ack_rx.await, Ok(true)) {
                             if let Err(e) = state_clone
-                                .db_call(move |db| db.delete_mailbox_messages(&d_id, &ids))
+                                .db_call(move |db| db.delete_non_wipe_mailbox_messages(&d_id, &ids))
                                 .await
                             {
                                 tracing::error!("Failed to delete delivered mailbox messages: {e}");
@@ -366,6 +435,7 @@ async fn handle_signaling_message(
                         content,
                         tx,
                         current_device_id,
+                        current_identity_id,
                         batch_depth + 1,
                     )
                     .await;

@@ -36,13 +36,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         name: format!("Example {}", username),
         root_public_key: public_key_hex.clone(),
         pow_nonce,
+        device_id: "example-device-1".to_string(),
+        device_public_key: public_key_hex.clone(),
+        device_name: Some("Example Device".to_string()),
+        node_id: None,
+        revocation_authority_pk: public_key_hex.clone(),
+        recovery_authority_pk: public_key_hex.clone(),
+        sss_recovery_pk: None,
+        revocation_epoch: 1,
     };
     let mut reg_buf = Vec::new();
     reg_req.encode(&mut reg_buf)?;
+    let reg_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .to_string();
+    let reg_hash = hex::encode(crypto::hmac::sha512(&reg_buf));
+    let reg_sig_msg = format!("POST|/register|{reg_ts}|{reg_hash}");
+    let reg_sig = hex::encode(signing_key.sign(reg_sig_msg.as_bytes()).as_bytes());
 
     let resp = client
         .post(format!("{}/register", server_url))
         .header("Content-Type", "application/x-protobuf")
+        .header("X-Timestamp", reg_ts)
+        .header("X-Signature", reg_sig)
         .body(reg_buf)
         .send()?;
 
@@ -68,8 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("📤 Uploading Share...");
     let resp = client
         .post(format!("{}/shares", server_url))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", "example-device-1")
         .header("X-Timestamp", &timestamp)
         .header("X-Signature", signature)
         .header("Content-Type", "application/octet-stream")

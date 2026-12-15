@@ -12,7 +12,29 @@ message SignalingMessage {
         MailboxPush mailbox_push = 6;
         ErrorMessage error_message = 7;
         Batch batch = 8;
+        PeerPresencePush peer_presence_push = 9;
+        DeviceStatusPush device_status_push = 10;
+        WipeAckPush wipe_ack_push = 11;
     }
+}
+
+message PeerPresencePush {
+    string device_id = 1;
+    bool online = 2;
+    string last_active = 3;
+    optional string node_id = 4;
+}
+
+message DeviceStatusPush {
+    string device_id = 1;
+    string status = 2;
+    uint32 wipe_stage = 3;
+}
+
+message WipeAckPush {
+    string device_id = 1;
+    bytes wipe_ack_blob = 2;
+    string acked_at = 3;
 }
 
 message Batch {
@@ -65,6 +87,11 @@ message DeviceInfo {
     string last_active = 4;
     uint32 protocol_version = 5;
     optional string node_id = 6;
+    string status = 7;
+    uint32 wipe_stage = 8;
+    string added_at = 9;
+    optional string revoked_at = 10;
+    optional string wipe_acked_at = 11;
 }
 
 message RegisterDeviceRequest {
@@ -73,6 +100,9 @@ message RegisterDeviceRequest {
     optional string name = 3;
     uint32 protocol_version = 4;
     optional string node_id = 5;
+    string device_id = 6;
+    string timestamp = 7;
+    string registration_proof = 8;
 }
 
 message RegisterDeviceResponse {
@@ -84,6 +114,14 @@ message RegisterIdentityRequest {
     string root_public_key = 2;
     uint64 pow_nonce = 3;
     string name = 4;
+    string device_id = 5;
+    string device_public_key = 6;
+    optional string device_name = 7;
+    optional string node_id = 8;
+    string revocation_authority_pk = 9;
+    string recovery_authority_pk = 10;
+    optional string sss_recovery_pk = 11;
+    uint64 revocation_epoch = 12;
 }
 
 message UpdateIdentityNameRequest {
@@ -92,6 +130,68 @@ message UpdateIdentityNameRequest {
 
 message RegisterIdentityResponse {
     string id = 1;
+    string device_id = 2;
+}
+
+message RotateRevocationKeyRequest {
+    string user_id = 1;
+    uint64 old_epoch = 2;
+    uint64 new_epoch = 3;
+    string new_revocation_authority_pk = 4;
+    string new_rev_salt_hex = 5;
+    string signer_type = 6;
+    string timestamp = 7;
+    string signature = 8;
+}
+
+message RegisterSssKeyRequest {
+    string user_id = 1;
+    uint64 epoch = 2;
+    string sss_recovery_pk = 3;
+    string timestamp = 4;
+    string signature = 5;
+}
+
+message RevokeDeviceRelayRequest {
+    string user_id = 1;
+    uint64 revocation_epoch = 2;
+    string timestamp = 3;
+    string master_auth_signature = 4;
+    bytes remote_wipe_command = 5;
+    bytes rotation_chain = 6;
+}
+
+message WipeAckRequest {
+    string identity_id = 1;
+    string timestamp = 2;
+    bytes wipe_ack_blob = 3;
+}
+
+message CreatePairingCodeRequest {
+    string lookup_id = 1;
+    string sender_ephemeral_pk = 2;
+    bytes pake_msg1 = 3;
+    bytes encrypted_locator = 4;
+    uint32 ttl_seconds = 5;
+}
+
+message ResolvePairingCodeRequest {
+    string lookup_id = 1;
+}
+
+message ResolvePairingCodeResponse {
+    string sender_ephemeral_pk = 1;
+    bytes pake_msg1 = 2;
+    bytes encrypted_locator = 3;
+}
+
+message SubmitPakeConfirmRequest {
+    string lookup_id = 1;
+    bytes pake_msg2 = 2;
+}
+
+message PollPakeConfirmResponse {
+    bytes pake_msg2 = 1;
 }
 
 message MailboxEnqueueRequest {

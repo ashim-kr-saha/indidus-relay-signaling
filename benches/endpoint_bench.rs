@@ -105,15 +105,33 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
             let req = RegisterIdentityRequest {
                 username: username.clone(),
                 name: format!("Bench {}", username),
-                root_public_key: pk_hex,
+                root_public_key: pk_hex.clone(),
                 pow_nonce,
+                device_id: format!("dev-{username}"),
+                device_public_key: pk_hex.clone(),
+                device_name: Some("Bench Device".to_string()),
+                node_id: None,
+                revocation_authority_pk: pk_hex.clone(),
+                recovery_authority_pk: pk_hex,
+                sss_recovery_pk: None,
+                revocation_epoch: 1,
             };
             let mut buf = Vec::new();
             req.encode(&mut buf).unwrap();
+            let reg_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let reg_hash = hex::encode(crypto::hmac::sha512(&buf));
+            let reg_sig_msg = format!("POST|/register|{reg_ts}|{reg_hash}");
+            let reg_sig = hex::encode(signing_key.sign(reg_sig_msg.as_bytes()).as_bytes());
 
             let resp = client
                 .post(format!("{}/register", server.url))
                 .header("Content-Type", "application/x-protobuf")
+                .header("X-Timestamp", reg_ts)
+                .header("X-Signature", reg_sig)
                 .body(buf)
                 .send()
                 .await
@@ -133,22 +151,40 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
         let req = RegisterIdentityRequest {
             username: username.to_string(),
             name: format!("Bench {}", username),
-            root_public_key: pk_hex,
+            root_public_key: pk_hex.clone(),
             pow_nonce: pow,
+            device_id: format!("dev-{username}"),
+            device_public_key: pk_hex.clone(),
+            device_name: Some("Bench Device".to_string()),
+            node_id: None,
+            revocation_authority_pk: pk_hex.clone(),
+            recovery_authority_pk: pk_hex,
+            sss_recovery_pk: None,
+            revocation_epoch: 1,
         };
         let mut buf = Vec::new();
         req.encode(&mut buf).unwrap();
+        let reg_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let reg_hash = hex::encode(crypto::hmac::sha512(&buf));
+        let reg_sig_msg = format!("POST|/register|{reg_ts}|{reg_hash}");
+        let reg_sig = hex::encode(sk.sign(reg_sig_msg.as_bytes()).as_bytes());
 
         client
             .post(format!("{}/register", server.url))
             .header("Content-Type", "application/x-protobuf")
+            .header("X-Timestamp", reg_ts)
+            .header("X-Signature", reg_sig)
             .body(buf)
             .send()
             .await
             .unwrap();
         (username.to_string(), sk)
     });
-    let fixed_pk_hex = hex::encode(fixed_signing_key.verifying_key().as_bytes());
+    let _fixed_pk_hex = hex::encode(fixed_signing_key.verifying_key().as_bytes());
 
     c.bench_function("endpoint_signaling_list_devices", |b| {
         b.to_async(&server.runtime).iter(|| async {
@@ -161,8 +197,7 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
                 generate_signature(&fixed_signing_key, "GET", "/devices", &timestamp, &[]);
             let resp = client
                 .get(format!("{}/devices", server.url))
-                .header("X-Identity", &fixed_username)
-                .header("X-Public-Key", &fixed_pk_hex)
+                .header("X-Device-Id", format!("dev-{fixed_username}"))
                 .header("X-Timestamp", &timestamp)
                 .header("X-Signature", &signature)
                 .send()

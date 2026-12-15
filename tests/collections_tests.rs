@@ -2,12 +2,11 @@
 
 mod common;
 use chrono::DateTime;
-use common::{TestServer, generate_signature, solve_pow};
+use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
 use indidus_relay_proto::signaling::{
     AcceptCollectionInviteRequest, CollectionEpochSnapshot, CollectionInviteRequest,
-    CollectionInvitesList, CollectionMembersList, RegisterIdentityRequest,
-    UpdateCollectionMemberRoleRequest,
+    CollectionInvitesList, CollectionMembersList, UpdateCollectionMemberRoleRequest,
 };
 use prost::Message;
 use reqwest::{Client, StatusCode};
@@ -24,19 +23,8 @@ async fn register_user(
     let pk_hex = hex::encode(sk.verifying_key().as_bytes());
     let pow = solve_pow(username, difficulty);
 
-    let req = RegisterIdentityRequest {
-        username: username.to_string(),
-        name: format!("Display {}", username),
-        root_public_key: pk_hex.clone(),
-        pow_nonce: pow,
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    let resp = client
-        .post(url)
-        .header("Content-Type", "application/x-protobuf")
-        .body(buf)
+    let req = make_register_req(username, &pk_hex, pow, &format!("dev-{username}"));
+    let resp = signed_register_request(client, url, &sk, &req)
         .send()
         .await
         .unwrap();
@@ -98,10 +86,12 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let client = Client::new();
     let diff = server.config.auth.registration_difficulty;
 
-    let (alice_pk, alice_key) =
+    let (_alice_pk, alice_key) =
         register_user(&client, &server.url("/register"), "alice_col", diff).await;
-    let (bob_pk, bob_key) = register_user(&client, &server.url("/register"), "bob_col", diff).await;
-    let (eve_pk, eve_key) = register_user(&client, &server.url("/register"), "eve_col", diff).await;
+    let (_bob_pk, bob_key) =
+        register_user(&client, &server.url("/register"), "bob_col", diff).await;
+    let (_eve_pk, eve_key) =
+        register_user(&client, &server.url("/register"), "eve_col", diff).await;
 
     let col_id = Uuid::new_v4().to_string();
 
@@ -134,8 +124,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*eve_key.to_seed_bytes(), "PUT", &wedge_path, ts, &wbuf);
     let resp = client
         .put(server.url(&wedge_path))
-        .header("X-Identity", "eve_col")
-        .header("X-Public-Key", &eve_pk)
+        .header("X-Device-Id", "dev-eve_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(wbuf)
@@ -163,8 +152,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     );
     let resp = client
         .post(server.url("/collections/invites"))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .header("Content-Type", "application/x-protobuf")
@@ -186,8 +174,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     );
     let resp = client
         .get(server.url("/collections/invites"))
-        .header("X-Identity", "bob_col")
-        .header("X-Public-Key", &bob_pk)
+        .header("X-Device-Id", "dev-bob_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .header("Accept", "application/x-protobuf")
@@ -213,8 +200,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*bob_key.to_seed_bytes(), "POST", &accept_path, ts, &abuf);
     let resp = client
         .post(server.url(&accept_path))
-        .header("X-Identity", "bob_col")
-        .header("X-Public-Key", &bob_pk)
+        .header("X-Device-Id", "dev-bob_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .header("Content-Type", "application/x-protobuf")
@@ -230,8 +216,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*alice_key.to_seed_bytes(), "GET", &members_path, ts, &[]);
     let resp = client
         .get(server.url(&members_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .header("Accept", "application/x-protobuf")
@@ -272,8 +257,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*alice_key.to_seed_bytes(), "PUT", &snap_path, ts, &fbuf);
     let resp = client
         .put(server.url(&snap_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(fbuf)
@@ -298,8 +282,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*bob_key.to_seed_bytes(), "PUT", &snap_path, ts, &bbuf);
     let resp = client
         .put(server.url(&snap_path))
-        .header("X-Identity", "bob_col")
-        .header("X-Public-Key", &bob_pk)
+        .header("X-Device-Id", "dev-bob_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(bbuf)
@@ -324,8 +307,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*alice_key.to_seed_bytes(), "PUT", &snap_path, ts, &sbuf);
     let resp = client
         .put(server.url(&snap_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(sbuf)
@@ -350,8 +332,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*alice_key.to_seed_bytes(), "PUT", &snap_path, ts, &sbuf2);
     let resp = client
         .put(server.url(&snap_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(sbuf2)
@@ -381,8 +362,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     );
     let resp = client
         .put(server.url(&snap_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(stale_buf)
@@ -396,8 +376,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*bob_key.to_seed_bytes(), "GET", &snap_path, ts, &[]);
     let resp = client
         .get(server.url(&snap_path))
-        .header("X-Identity", "bob_col")
-        .header("X-Public-Key", &bob_pk)
+        .header("X-Device-Id", "dev-bob_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .send()
@@ -412,8 +391,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*eve_key.to_seed_bytes(), "GET", &snap_path, ts, &[]);
     let resp = client
         .get(server.url(&snap_path))
-        .header("X-Identity", "eve_col")
-        .header("X-Public-Key", &eve_pk)
+        .header("X-Device-Id", "dev-eve_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .send()
@@ -439,8 +417,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     );
     let resp = client
         .patch(server.url(&bob_member_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(role_buf)
@@ -460,8 +437,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     );
     let resp = client
         .delete(server.url(&bob_member_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .send()
@@ -474,8 +450,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*bob_key.to_seed_bytes(), "GET", &snap_path, ts, &[]);
     let resp = client
         .get(server.url(&snap_path))
-        .header("X-Identity", "bob_col")
-        .header("X-Public-Key", &bob_pk)
+        .header("X-Device-Id", "dev-bob_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .send()
@@ -498,8 +473,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*bob_key.to_seed_bytes(), "PUT", &snap_path, ts, &bwbuf);
     let resp = client
         .put(server.url(&snap_path))
-        .header("X-Identity", "bob_col")
-        .header("X-Public-Key", &bob_pk)
+        .header("X-Device-Id", "dev-bob_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .body(bwbuf)
@@ -513,8 +487,7 @@ async fn test_collection_invites_and_snapshot_monotonic_overwrite_purge() {
     let sig = generate_signature(&*alice_key.to_seed_bytes(), "DELETE", &snap_path, ts, &[]);
     let resp = client
         .delete(server.url(&snap_path))
-        .header("X-Identity", "alice_col")
-        .header("X-Public-Key", &alice_pk)
+        .header("X-Device-Id", "dev-alice_col")
         .header("X-Timestamp", ts.to_string())
         .header("X-Signature", sig)
         .send()
@@ -529,7 +502,7 @@ async fn test_collection_snapshot_route_is_rate_limited() {
     let client = Client::new();
     let diff = server.config.auth.registration_difficulty;
 
-    let (alice_pk, alice_key) =
+    let (_alice_pk, alice_key) =
         register_user(&client, &server.url("/register"), "alice_rl", diff).await;
     let col_id = Uuid::new_v4().to_string();
     let snap_path = format!("/collections/{col_id}/snapshot");
@@ -540,8 +513,7 @@ async fn test_collection_snapshot_route_is_rate_limited() {
         let sig = generate_signature(&*alice_key.to_seed_bytes(), "GET", &snap_path, ts, &[]);
         let resp = client
             .get(server.url(&snap_path))
-            .header("X-Identity", "alice_rl")
-            .header("X-Public-Key", &alice_pk)
+            .header("X-Device-Id", "dev-alice_rl")
             .header("X-Timestamp", ts.to_string())
             .header("X-Signature", sig)
             .send()

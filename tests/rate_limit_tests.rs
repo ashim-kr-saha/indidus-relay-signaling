@@ -1,9 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, solve_pow};
-use indidus_relay_proto::signaling::RegisterIdentityRequest;
-use prost::Message;
+use common::{TestServer, make_register_req, signed_register_request, solve_pow};
 use reqwest::{Client, StatusCode};
 
 #[tokio::test]
@@ -23,19 +21,13 @@ async fn test_registration_rate_limiting() {
         let unique_username = format!("{}_{}", username, i);
         let pow_nonce = solve_pow(&unique_username, server.config.auth.registration_difficulty);
 
-        let req = RegisterIdentityRequest {
-            username: unique_username,
-            name: "Rate Limit User".to_string(),
-            root_public_key: public_key_hex.clone(),
+        let req = make_register_req(
+            &unique_username,
+            &public_key_hex,
             pow_nonce,
-        };
-        let mut buf = Vec::new();
-        req.encode(&mut buf).unwrap();
-
-        let resp = client
-            .post(server.url("/register"))
-            .header("Content-Type", "application/x-protobuf")
-            .body(buf)
+            &format!("dev-{unique_username}"),
+        );
+        let resp = signed_register_request(&client, &server.url("/register"), &signing_key, &req)
             .send()
             .await
             .unwrap();

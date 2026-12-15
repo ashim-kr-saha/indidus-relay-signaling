@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, solve_pow};
+use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
 use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
-use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use prost::Message;
 use reqwest::Client;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,19 +22,9 @@ async fn test_full_lifecycle_v4() {
     // 2. Register
     let pow_nonce = solve_pow(username, server.config.auth.registration_difficulty);
 
-    let req = RegisterIdentityRequest {
-        username: username.to_string(),
-        name: format!("Display {}", username),
-        root_public_key: public_key_hex.clone(),
-        pow_nonce,
-    };
-    let mut buf = Vec::new();
-    req.encode(&mut buf).unwrap();
-
-    let res = client
-        .post(server.url("/register"))
-        .header("Content-Type", "application/x-protobuf")
-        .body(buf)
+    let device_id = format!("dev-{username}");
+    let req = make_register_req(username, &public_key_hex, pow_nonce, &device_id);
+    let res = signed_register_request(&client, &server.url("/register"), &signing_key, &req)
         .send()
         .await
         .unwrap();
@@ -58,8 +47,7 @@ async fn test_full_lifecycle_v4() {
 
     let res = client
         .post(server.url("/shares"))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", &device_id)
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .body(body.to_vec())
@@ -96,8 +84,7 @@ async fn test_full_lifecycle_v4() {
 
     let res = client
         .delete(server.url(&format!("/shares/{}", share_id)))
-        .header("X-Identity", username)
-        .header("X-Public-Key", &public_key_hex)
+        .header("X-Device-Id", &device_id)
         .header("X-Timestamp", timestamp.to_string())
         .header("X-Signature", signature)
         .send()

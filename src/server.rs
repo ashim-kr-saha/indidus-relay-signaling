@@ -19,6 +19,7 @@ use tower_http::trace::TraceLayer;
 #[derive(Clone, Debug)]
 pub struct VerifiedClientCertInfo {
     pub common_name: Option<String>,
+    pub device_id: Option<String>,
     pub fingerprint_sha512: String,
     pub serial_hex: String,
 }
@@ -30,10 +31,12 @@ pub struct AppState {
     pub config: Config,
     pub db: Db,
     pub peers: DashMap<String, mpsc::Sender<crate::signaling::OutboundFrame>>,
-    pub pairing_sessions: mini_moka::sync::Cache<String, (Vec<u8>, Option<Vec<u8>>)>,
+    pub pairing_sessions: mini_moka::sync::Cache<String, crate::pairing::PairingCodeSlot>,
+    pub pairing_lock: std::sync::Mutex<()>,
     /// Bounded TTL replay cache preventing request & WS_INIT signature replay within the ±60s window.
     pub replay_cache: mini_moka::sync::Cache<String, ()>,
     pub replay_lock: std::sync::Mutex<()>,
+    pub http_client: reqwest::Client,
     pub prometheus_handle: PrometheusHandle,
     /// Limits concurrent cryptographic handshakes to prevent CPU saturation (Thundering Herd)
     pub handshake_semaphore: Arc<tokio::sync::Semaphore>,
@@ -72,13 +75,26 @@ impl AppState {
         let max_concurrent_handshakes = 200; // Hard limit for safety on small instances
         let handshake_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent_handshakes));
 
+        let mut http_builder = reqwest::Client::builder()
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(ca_path) = &config.gate.gate_ca_cert_path {
+            let pem_bytes = std::fs::read(ca_path)
+                .map_err(|e| anyhow::anyhow!("Failed to read gate_ca_cert_path: {}", e))?;
+            let ca_cert = reqwest::Certificate::from_pem(&pem_bytes)?;
+            http_builder = http_builder.tls_certs_only(vec![ca_cert]);
+        }
+        let http_client = http_builder.build()?;
+
         Ok(Self {
             config,
             db,
             peers: DashMap::new(),
             pairing_sessions,
+            pairing_lock: std::sync::Mutex::new(()),
             replay_cache,
             replay_lock: std::sync::Mutex::new(()),
+            http_client,
             prometheus_handle,
             handshake_semaphore,
         })
@@ -107,18 +123,9 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/friends/{username}", delete(crate::friends::remove_friend))
         .route("/turn", get(crate::turn::get_turn_credentials))
         .route("/audit", get(crate::audit::get_audit_logs))
-        .route("/push/{device_id}", get(crate::push::push_stream))
         .route("/ws", get(crate::signaling::signaling_handler))
         .route("/mailbox", post(crate::mailbox::enqueue_message))
         .route("/mailbox/{device_id}", get(crate::mailbox::get_mailbox))
-        .route(
-            "/pairing/{session_id}/respond",
-            post(crate::pairing::respond_pairing),
-        )
-        .route(
-            "/pairing/{session_id}/poll",
-            get(crate::pairing::poll_pairing),
-        )
         .route("/shares", post(crate::relay::upload_share))
         .route(
             "/shares/{id}",
@@ -155,6 +162,16 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
+                "/identities/rotate-revocation-key",
+                post(crate::auth::rotate_revocation_key)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/identities/sss-key",
+                post(crate::auth::register_sss_key)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
                 "/register",
                 post(crate::auth::register_identity)
                     .layer(GovernorLayer::new(governor_config.clone())),
@@ -171,9 +188,18 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
-                "/devices/{id}",
+                "/devices/verify-active",
+                post(crate::devices::verify_active_device)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/devices/{id}/revoke",
                 post(crate::devices::revoke_device)
                     .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/devices/{id}/wipe-ack",
+                post(crate::devices::wipe_ack).layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
                 "/friends",
@@ -211,8 +237,24 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .layer(GovernorLayer::new(governor_config.clone())),
             )
             .route(
-                "/pairing/initiate",
-                post(crate::pairing::initiate_pairing)
+                "/pairing/codes",
+                post(crate::pairing::create_pairing_code)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/pairing/codes/resolve",
+                post(crate::pairing::resolve_pairing_code)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/pairing/codes/{lookup_id}/confirm",
+                post(crate::pairing::submit_pake_confirm)
+                    .get(crate::pairing::poll_pake_confirm)
+                    .layer(GovernorLayer::new(governor_config.clone())),
+            )
+            .route(
+                "/pairing/codes/{lookup_id}",
+                delete(crate::pairing::delete_pairing_code)
                     .layer(GovernorLayer::new(governor_config.clone())),
             );
     } else {
@@ -221,6 +263,11 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 "/identities/verify-key",
                 post(crate::auth::verify_identity_key),
             )
+            .route(
+                "/identities/rotate-revocation-key",
+                post(crate::auth::rotate_revocation_key),
+            )
+            .route("/identities/sss-key", post(crate::auth::register_sss_key))
             .route("/register", post(crate::auth::register_identity))
             .route(
                 "/identities/me/name",
@@ -230,7 +277,12 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 "/devices",
                 post(crate::devices::register_device).get(crate::devices::list_devices),
             )
-            .route("/devices/{id}", post(crate::devices::revoke_device))
+            .route(
+                "/devices/verify-active",
+                post(crate::devices::verify_active_device),
+            )
+            .route("/devices/{id}/revoke", post(crate::devices::revoke_device))
+            .route("/devices/{id}/wipe-ack", post(crate::devices::wipe_ack))
             .route(
                 "/friends",
                 post(crate::friends::send_friend_request).get(crate::friends::list_friends),
@@ -259,7 +311,19 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                     .get(crate::collections::get_collection_snapshot)
                     .delete(crate::collections::delete_collection_snapshot),
             )
-            .route("/pairing/initiate", post(crate::pairing::initiate_pairing));
+            .route("/pairing/codes", post(crate::pairing::create_pairing_code))
+            .route(
+                "/pairing/codes/resolve",
+                post(crate::pairing::resolve_pairing_code),
+            )
+            .route(
+                "/pairing/codes/{lookup_id}/confirm",
+                post(crate::pairing::submit_pake_confirm).get(crate::pairing::poll_pake_confirm),
+            )
+            .route(
+                "/pairing/codes/{lookup_id}",
+                delete(crate::pairing::delete_pairing_code),
+            );
     }
 
     router
@@ -393,9 +457,16 @@ fn extract_verified_client_cert(conn: &rustls::ServerConnection) -> TlsVerifiedC
         .next()
         .and_then(|attr| attr.as_str().ok())
         .map(ToString::to_string);
+    let device_id = parsed
+        .subject()
+        .iter_organizational_unit()
+        .next()
+        .and_then(|attr| attr.as_str().ok())
+        .map(ToString::to_string);
     let serial_hex = hex::encode(parsed.raw_serial());
     TlsVerifiedClientCert(Some(VerifiedClientCertInfo {
         common_name,
+        device_id,
         fingerprint_sha512,
         serial_hex,
     }))
