@@ -772,7 +772,8 @@ impl Db {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if count >= 64
-            || total_size + (remote_wipe_payload.len() as i64) + (extra_len as i64) > 4 * 1024 * 1024
+            || total_size + (remote_wipe_payload.len() as i64) + (extra_len as i64)
+                > 4 * 1024 * 1024
         {
             tx.execute(
                 "DELETE FROM mailbox WHERE target_device_id = ?1 AND is_wipe = 0",

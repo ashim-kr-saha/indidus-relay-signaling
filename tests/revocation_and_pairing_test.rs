@@ -659,9 +659,12 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
             .to_string(),
         ))
         .unwrap();
-    mock_connect.extensions_mut().insert(axum::extract::ConnectInfo(
-        std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
-    ));
+    mock_connect
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))));
     let r_vk_root = app.clone().oneshot(mock_connect).await.unwrap();
     assert_eq!(r_vk_root.status(), StatusCode::OK);
     let vk_root_json: serde_json::Value = serde_json::from_slice(
@@ -686,9 +689,12 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
             .to_string(),
         ))
         .unwrap();
-    req_revoked.extensions_mut().insert(axum::extract::ConnectInfo(
-        std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
-    ));
+    req_revoked
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))));
     let r_vk_rev = app.clone().oneshot(req_revoked).await.unwrap();
     let vk_rev_json: serde_json::Value = serde_json::from_slice(
         &axum::body::to_bytes(r_vk_rev.into_body(), usize::MAX)

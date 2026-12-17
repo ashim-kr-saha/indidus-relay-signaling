@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
+use common::{
+    TestServer, generate_signature, make_register_req, signed_register_request, solve_pow,
+};
 use crypto::HybridSigningKey;
 use futures::{SinkExt, StreamExt};
 use indidus_relay_proto::signaling::{
@@ -77,10 +79,7 @@ async fn test_mailbox_and_signaling() {
         .as_secs();
 
     let id_hash_hex = hex::encode(crypto::hmac::sha512(bob_identity_id.as_bytes()));
-    let msg_to_sign = format!(
-        "WS_INIT|{}|{}|{}",
-        bob_device_id, timestamp, id_hash_hex
-    );
+    let msg_to_sign = format!("WS_INIT|{}|{}|{}", bob_device_id, timestamp, id_hash_hex);
     let signature = bob_key.sign(msg_to_sign.as_bytes());
     let sig_hex = hex::encode(signature.as_bytes());
 

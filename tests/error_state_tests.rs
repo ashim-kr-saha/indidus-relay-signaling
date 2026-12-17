@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
-use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
+use common::{
+    TestServer, generate_signature, make_register_req, signed_register_request, solve_pow,
+};
 use crypto::HybridSigningKey;
 use indidus_relay_proto::relay::UploadResponse;
 use indidus_relay_proto::signaling::ErrorResponse;

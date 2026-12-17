@@ -327,9 +327,8 @@ pub async fn revoke_device(
     }
 
     if !payload.rotation_chain.is_empty() {
-        serde_json::from_slice::<serde_json::Value>(&payload.rotation_chain).map_err(|e| {
-            Error::BadRequest(format!("Invalid rotation_chain JSON: {e}"))
-        })?;
+        serde_json::from_slice::<serde_json::Value>(&payload.rotation_chain)
+            .map_err(|e| Error::BadRequest(format!("Invalid rotation_chain JSON: {e}")))?;
     }
 
     let iid = auth.identity_id.clone();

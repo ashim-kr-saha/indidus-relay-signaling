@@ -2,7 +2,9 @@
 
 mod common;
 use chrono::DateTime;
-use common::{TestServer, generate_signature, make_register_req, signed_register_request, solve_pow};
+use common::{
+    TestServer, generate_signature, make_register_req, signed_register_request, solve_pow,
+};
 use crypto::HybridSigningKey;
 use indidus_relay_proto::signaling::{
     AcceptCollectionInviteRequest, CollectionEpochSnapshot, CollectionInviteRequest,

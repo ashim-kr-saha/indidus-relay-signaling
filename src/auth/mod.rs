@@ -39,8 +39,8 @@ pub async fn register_identity(
     uri: Uri,
     body: Bytes,
 ) -> Result<impl IntoResponse> {
-    let payload =
-        RegisterIdentityRequest::decode(body.as_ref()).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let payload = RegisterIdentityRequest::decode(body.as_ref())
+        .map_err(|e| Error::BadRequest(e.to_string()))?;
     // 0. Verify native TLS mTLS client certificate (ML-DSA-87 via WebPkiClientVerifier).
     // Spoofable proxy headers (such as X-Client-Cert-Verified) are intentionally never trusted.
     let normalized_device_id = payload.device_id.trim();
@@ -186,9 +186,7 @@ pub async fn register_identity(
             device_id,
         } => (identity_id, device_id),
         IdentityRegistrationResult::UsernameConflict => {
-            return Err(Error::Conflict(
-                "Username already registered".to_string(),
-            ));
+            return Err(Error::Conflict("Username already registered".to_string()));
         }
     };
 
