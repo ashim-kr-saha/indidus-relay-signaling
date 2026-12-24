@@ -386,17 +386,22 @@ pub fn build_tls_acceptor(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("tls.key_path is required when tls.enabled = true"))?;
 
-    let mut cert_reader = std::io::BufReader::new(std::fs::File::open(cert_path)?);
+    use rustls_pki_types::pem::PemObject;
+
     let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut key_reader = std::io::BufReader::new(std::fs::File::open(key_path)?);
-    let key = rustls_pemfile::private_key(&mut key_reader)?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in {}", key_path))?;
+        rustls_pki_types::CertificateDer::pem_file_iter(cert_path)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_file(key_path).map_err(|e| match e {
+        rustls_pki_types::pem::Error::NoItemsFound => {
+            anyhow::anyhow!("No private key found in {}", key_path)
+        }
+        other => anyhow::Error::new(other),
+    })?;
 
     let client_auth = if let Some(client_ca_path) = &config.client_ca_path {
-        let mut ca_reader = std::io::BufReader::new(std::fs::File::open(client_ca_path)?);
         let ca_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut ca_reader).collect::<std::result::Result<Vec<_>, _>>()?;
+            rustls_pki_types::CertificateDer::pem_file_iter(client_ca_path)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut roots = rustls::RootCertStore::empty();
         for cert in ca_certs {
             roots.add(cert)?;
@@ -406,9 +411,8 @@ pub fn build_tls_acceptor(
             provider.clone(),
         );
         if let Some(crl_path) = &config.client_crl_path {
-            let mut crl_reader = std::io::BufReader::new(std::fs::File::open(crl_path)?);
             let crls: Vec<rustls_pki_types::CertificateRevocationListDer<'static>> =
-                rustls_pemfile::crls(&mut crl_reader)
+                rustls_pki_types::CertificateRevocationListDer::pem_file_iter(crl_path)?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
             if !crls.is_empty() {
                 verifier_builder = verifier_builder.with_crls(crls);
