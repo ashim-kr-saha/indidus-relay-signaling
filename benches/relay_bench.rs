@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use indidus_relay_signaling::db::Db;
+use std::hint::black_box;
 use std::time::Duration;
 
 fn bench_relay_db(c: &mut Criterion) {

@@ -1,12 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use crypto::HybridSigningKey;
 use indidus_relay_proto::signaling::RegisterIdentityRequest;
 use indidus_relay_signaling::{Config, server::AppState};
 use prost::Message;
 use reqwest::Client;
 use sha2::{Digest, Sha512};
+use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use crypto::HybridSigningKey;
 use indidus_relay_signaling::auth::validate_request_signature;
+use std::hint::black_box;
 
 fn bench_auth_validation(c: &mut Criterion) {
     let signing_key = HybridSigningKey::generate();

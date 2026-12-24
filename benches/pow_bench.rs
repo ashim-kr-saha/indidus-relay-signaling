@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use rayon::iter::IntoParallelIterator;
 use rayon::prelude::*;
 use sha2::{Digest, Sha512};
+use std::hint::black_box;
 
 fn solve_pow(username: &str, difficulty: u32) -> u64 {
     let base_hasher = Sha512::new().chain_update(username.as_bytes());
