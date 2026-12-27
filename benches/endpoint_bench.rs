@@ -103,12 +103,24 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
 
             let pow_nonce = solve_pow(&username, server.config.auth.registration_difficulty);
 
+            let kem_kp = crypto::HybridKemKeypair::generate();
+            let kem_pk_hex = hex::encode(kem_kp.public_key().as_bytes());
+            let reg_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let dev_id = format!("dev-{username}");
+            let proof_msg = format!(
+                "REGISTER_IDENTITY|{username}|{dev_id}|{pk_hex}|{kem_pk_hex}|{reg_ts}"
+            );
+            let reg_proof = hex::encode(signing_key.sign(proof_msg.as_bytes()).as_bytes());
             let req = RegisterIdentityRequest {
                 username: username.clone(),
                 name: format!("Bench {}", username),
                 root_public_key: pk_hex.clone(),
                 pow_nonce,
-                device_id: format!("dev-{username}"),
+                device_id: dev_id,
                 device_public_key: pk_hex.clone(),
                 device_name: Some("Bench Device".to_string()),
                 node_id: None,
@@ -116,14 +128,11 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
                 recovery_authority_pk: pk_hex,
                 sss_recovery_pk: None,
                 revocation_epoch: 1,
+                device_kem_public_key: kem_pk_hex,
+                registration_proof: reg_proof,
             };
             let mut buf = Vec::new();
             req.encode(&mut buf).unwrap();
-            let reg_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                .to_string();
             let reg_hash = hex::encode(crypto::hmac::sha512(&buf));
             let reg_sig_msg = format!("POST|/register|{reg_ts}|{reg_hash}");
             let reg_sig = hex::encode(signing_key.sign(reg_sig_msg.as_bytes()).as_bytes());
@@ -149,12 +158,24 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
         let pk_hex = hex::encode(sk.verifying_key().as_bytes());
         let pow = solve_pow(username, server.config.auth.registration_difficulty);
 
+        let kem_kp = crypto::HybridKemKeypair::generate();
+        let kem_pk_hex = hex::encode(kem_kp.public_key().as_bytes());
+        let reg_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        let dev_id = format!("dev-{username}");
+        let proof_msg = format!(
+            "REGISTER_IDENTITY|{username}|{dev_id}|{pk_hex}|{kem_pk_hex}|{reg_ts}"
+        );
+        let reg_proof = hex::encode(sk.sign(proof_msg.as_bytes()).as_bytes());
         let req = RegisterIdentityRequest {
             username: username.to_string(),
             name: format!("Bench {}", username),
             root_public_key: pk_hex.clone(),
             pow_nonce: pow,
-            device_id: format!("dev-{username}"),
+            device_id: dev_id,
             device_public_key: pk_hex.clone(),
             device_name: Some("Bench Device".to_string()),
             node_id: None,
@@ -162,14 +183,11 @@ fn bench_signaling_endpoints(c: &mut Criterion) {
             recovery_authority_pk: pk_hex,
             sss_recovery_pk: None,
             revocation_epoch: 1,
+            device_kem_public_key: kem_pk_hex,
+            registration_proof: reg_proof,
         };
         let mut buf = Vec::new();
         req.encode(&mut buf).unwrap();
-        let reg_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .to_string();
         let reg_hash = hex::encode(crypto::hmac::sha512(&buf));
         let reg_sig_msg = format!("POST|/register|{reg_ts}|{reg_hash}");
         let reg_sig = hex::encode(sk.sign(reg_sig_msg.as_bytes()).as_bytes());

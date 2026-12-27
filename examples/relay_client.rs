@@ -31,6 +31,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("✅ PoW Solved: {}", pow_nonce);
 
     // 3. Register Identity
+    let kem_kp = crypto::HybridKemKeypair::generate();
+    let kem_pk_hex = hex::encode(kem_kp.public_key().as_bytes());
+    let reg_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .to_string();
+    let reg_proof_msg = format!(
+        "REGISTER_IDENTITY|{username}|example-device-1|{public_key_hex}|{kem_pk_hex}|{reg_ts}"
+    );
+    let reg_proof = hex::encode(signing_key.sign(reg_proof_msg.as_bytes()).as_bytes());
     let reg_req = RegisterIdentityRequest {
         username: username.to_string(),
         name: format!("Example {}", username),
@@ -44,13 +54,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         recovery_authority_pk: public_key_hex.clone(),
         sss_recovery_pk: None,
         revocation_epoch: 1,
+        device_kem_public_key: kem_pk_hex,
+        registration_proof: reg_proof,
     };
     let mut reg_buf = Vec::new();
     reg_req.encode(&mut reg_buf)?;
-    let reg_ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_secs()
-        .to_string();
     let reg_hash = hex::encode(crypto::hmac::sha512(&reg_buf));
     let reg_sig_msg = format!("POST|/register|{reg_ts}|{reg_hash}");
     let reg_sig = hex::encode(signing_key.sign(reg_sig_msg.as_bytes()).as_bytes());

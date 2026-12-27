@@ -204,6 +204,8 @@ pub fn make_register_req(
     pow_nonce: u64,
     device_id: &str,
 ) -> indidus_relay_proto::signaling::RegisterIdentityRequest {
+    let kem_kp = crypto::HybridKemKeypair::generate();
+    let kem_pk_hex = hex::encode(kem_kp.public_key().as_bytes());
     indidus_relay_proto::signaling::RegisterIdentityRequest {
         username: username.to_string(),
         name: format!("Display {}", username),
@@ -217,6 +219,8 @@ pub fn make_register_req(
         recovery_authority_pk: pk_hex.to_string(),
         sss_recovery_pk: None,
         revocation_epoch: 1,
+        device_kem_public_key: kem_pk_hex,
+        registration_proof: String::new(),
     }
 }
 
@@ -242,12 +246,33 @@ pub fn signed_register_request(
     signing_key: &crypto::HybridSigningKey,
     req: &indidus_relay_proto::signaling::RegisterIdentityRequest,
 ) -> reqwest::RequestBuilder {
-    let mut buf = Vec::new();
-    prost::Message::encode(req, &mut buf).expect("encode RegisterIdentityRequest");
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let mut owned = req.clone();
+    if owned.device_kem_public_key.trim().is_empty() {
+        let kem_kp = crypto::HybridKemKeypair::generate();
+        owned.device_kem_public_key = hex::encode(kem_kp.public_key().as_bytes());
+    }
+    if owned.registration_proof.trim().is_empty() {
+        let device_pk_hex = if owned.device_public_key.trim().is_empty() {
+            owned.root_public_key.trim()
+        } else {
+            owned.device_public_key.trim()
+        };
+        let proof_msg = format!(
+            "REGISTER_IDENTITY|{}|{}|{}|{}|{}",
+            owned.username,
+            owned.device_id.trim(),
+            device_pk_hex,
+            owned.device_kem_public_key.trim(),
+            ts
+        );
+        owned.registration_proof = hex::encode(signing_key.sign(proof_msg.as_bytes()).as_bytes());
+    }
+    let mut buf = Vec::new();
+    prost::Message::encode(&owned, &mut buf).expect("encode RegisterIdentityRequest");
     let sig = generate_signature(&*signing_key.to_seed_bytes(), "POST", "/register", ts, &buf);
     client
         .post(url)

@@ -78,13 +78,23 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
     let rev2_sk = HybridSigningKey::generate();
     let rec_sk = HybridSigningKey::generate();
 
+    let dev1_kem = crypto::HybridKemKeypair::generate();
+    let dev2_kem = crypto::HybridKemKeypair::generate();
     let dev1_pk_hex = hex::encode(dev1_sk.verifying_key().as_bytes());
     let dev2_pk_hex = hex::encode(dev2_sk.verifying_key().as_bytes());
+    let dev1_kem_hex = hex::encode(dev1_kem.public_key().as_bytes());
+    let dev2_kem_hex = hex::encode(dev2_kem.public_key().as_bytes());
     let rev_pk_hex = hex::encode(rev_sk.verifying_key().as_bytes());
     let rev2_pk_hex = hex::encode(rev2_sk.verifying_key().as_bytes());
     let rec_pk_hex = hex::encode(rec_sk.verifying_key().as_bytes());
 
     // 1. Register Identity + Device #1 atomically with client-generated device_id
+    let reg_ts = Utc::now().timestamp().to_string();
+    let reg_proof_msg = format!(
+        "REGISTER_IDENTITY|alice|dev-alice-1|{}|{}|{}",
+        dev1_pk_hex, dev1_kem_hex, reg_ts
+    );
+    let reg_id_proof = hex::encode(rev_sk.sign(reg_proof_msg.as_bytes()).as_bytes());
     let reg_id_req = RegisterIdentityRequest {
         username: "alice".to_string(),
         root_public_key: dev1_pk_hex.clone(),
@@ -98,10 +108,16 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
         recovery_authority_pk: rec_pk_hex.clone(),
         sss_recovery_pk: None,
         revocation_epoch: 1,
+        device_kem_public_key: dev1_kem_hex.clone(),
+        registration_proof: reg_id_proof,
     };
     let reg_body = reg_id_req.encode_to_vec();
-    let (reg_ts, reg_sig) =
-        sign_device_req(&dev1_sk, "dev-alice-1", "POST", "/register", &reg_body);
+    let reg_body_hash = hex::encode(crypto::hmac::sha512(&reg_body));
+    let reg_sig = hex::encode(
+        dev1_sk
+            .sign(format!("POST|/register|{reg_ts}|{reg_body_hash}").as_bytes())
+            .as_bytes(),
+    );
     let resp = app
         .clone()
         .oneshot(
@@ -109,7 +125,7 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
                 .method(Method::POST)
                 .uri("/register")
                 .header("Content-Type", "application/x-protobuf")
-                .header("X-Timestamp", reg_ts)
+                .header("X-Timestamp", reg_ts.clone())
                 .header("X-Signature", reg_sig)
                 .body(Body::from(reg_body.clone()))
                 .unwrap(),
@@ -124,8 +140,22 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
     assert_eq!(reg_id_resp.device_id, "dev-alice-1");
 
     // 1b. Duplicate username returns 409 Conflict (not 500)
-    let (dup_ts, dup_sig) =
-        sign_device_req(&dev1_sk, "dev-alice-1", "POST", "/register", &reg_body);
+    let dup_ts = (Utc::now().timestamp() + 1).to_string();
+    let dup_proof_msg = format!(
+        "REGISTER_IDENTITY|alice|dev-alice-1|{}|{}|{}",
+        dev1_pk_hex, dev1_kem_hex, dup_ts
+    );
+    let dup_req = RegisterIdentityRequest {
+        registration_proof: hex::encode(rev_sk.sign(dup_proof_msg.as_bytes()).as_bytes()),
+        ..reg_id_req
+    };
+    let dup_body = dup_req.encode_to_vec();
+    let dup_hash = hex::encode(crypto::hmac::sha512(&dup_body));
+    let dup_sig = hex::encode(
+        dev1_sk
+            .sign(format!("POST|/register|{dup_ts}|{dup_hash}").as_bytes())
+            .as_bytes(),
+    );
     let r_dup = app
         .clone()
         .oneshot(
@@ -135,7 +165,7 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
                 .header("Content-Type", "application/x-protobuf")
                 .header("X-Timestamp", dup_ts)
                 .header("X-Signature", dup_sig)
-                .body(Body::from(reg_body))
+                .body(Body::from(dup_body))
                 .unwrap(),
         )
         .await
@@ -145,8 +175,8 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
     // 2. Register Device #2 signed by RevocationRootKeypair
     let ts = Utc::now().timestamp().to_string();
     let proof_msg = format!(
-        "REGISTER_DEVICE|{}|dev-alice-2|{}|{}",
-        reg_id_resp.id, dev2_pk_hex, ts
+        "REGISTER_DEVICE|{}|dev-alice-2|{}|{}|{}",
+        reg_id_resp.id, dev2_pk_hex, dev2_kem_hex, ts
     );
     let reg_proof_hex = hex::encode(rev_sk.sign(proof_msg.as_bytes()).as_bytes());
     let reg_dev2 = RegisterDeviceRequest {
@@ -158,6 +188,7 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
         device_id: "dev-alice-2".to_string(),
         timestamp: ts.clone(),
         registration_proof: reg_proof_hex,
+        kem_public_key: dev2_kem_hex.clone(),
     };
     let resp = app
         .clone()
@@ -175,8 +206,8 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
 
     // 3. Conflicting device_id with validly signed proof for mismatched key/identity -> 409 Conflict
     let conflict_proof_msg = format!(
-        "REGISTER_DEVICE|{}|dev-alice-2|{}|{}",
-        reg_id_resp.id, dev1_pk_hex, ts
+        "REGISTER_DEVICE|{}|dev-alice-2|{}|{}|{}",
+        reg_id_resp.id, dev1_pk_hex, dev2_kem_hex, ts
     );
     let conflict_sig_hex = hex::encode(rev_sk.sign(conflict_proof_msg.as_bytes()).as_bytes());
     let conflicting_req = RegisterDeviceRequest {
@@ -513,7 +544,15 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
 
     // Another user ("bob") cannot poll or delete Alice's slot
     let bob_sk = HybridSigningKey::generate();
+    let bob_kem = crypto::HybridKemKeypair::generate();
     let bob_pk_hex = hex::encode(bob_sk.verifying_key().as_bytes());
+    let bob_kem_hex = hex::encode(bob_kem.public_key().as_bytes());
+    let bts = Utc::now().timestamp().to_string();
+    let bob_proof_msg = format!(
+        "REGISTER_IDENTITY|bob|dev-bob-1|{}|{}|{}",
+        bob_pk_hex, bob_kem_hex, bts
+    );
+    let bob_proof = hex::encode(bob_sk.sign(bob_proof_msg.as_bytes()).as_bytes());
     let bob_req = RegisterIdentityRequest {
         username: "bob".to_string(),
         root_public_key: bob_pk_hex.clone(),
@@ -527,9 +566,16 @@ async fn registration_conflict_revocation_wipe_ack_and_pake_pairing_flow() {
         recovery_authority_pk: bob_pk_hex,
         sss_recovery_pk: None,
         revocation_epoch: 1,
+        device_kem_public_key: bob_kem_hex,
+        registration_proof: bob_proof,
     }
     .encode_to_vec();
-    let (bts, bsig) = sign_device_req(&bob_sk, "dev-bob-1", "POST", "/register", &bob_req);
+    let bob_hash = hex::encode(crypto::hmac::sha512(&bob_req));
+    let bsig = hex::encode(
+        bob_sk
+            .sign(format!("POST|/register|{bts}|{bob_hash}").as_bytes())
+            .as_bytes(),
+    );
     let r_bob = app
         .clone()
         .oneshot(

@@ -7,14 +7,15 @@ use crate::{
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::State,
+    extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
 use indidus_relay_proto::signaling::{
     RegisterIdentityRequest, RegisterIdentityResponse, RegisterSssKeyRequest,
-    RotateRevocationKeyRequest, UpdateIdentityNameRequest,
+    RevocationRotationRecord, RevocationRotationsList, RotateRevocationKeyRequest,
+    UpdateIdentityNameRequest,
 };
 use prost::Message;
 use sha2::{Digest, Sha512};
@@ -82,15 +83,21 @@ pub async fn register_identity(
         ))
     })?;
 
-    let device_pk_bytes = if payload.device_public_key.trim().is_empty() {
-        root_pk_bytes.clone()
+    let device_pk_hex = if payload.device_public_key.trim().is_empty() {
+        payload.root_public_key.trim().to_string()
     } else {
-        let bytes = hex::decode(payload.device_public_key.trim())
-            .map_err(|_| Error::BadRequest("Invalid device_public_key hex".to_string()))?;
-        crypto::HybridVerifyingKey::from_bytes(&bytes)
-            .map_err(|e| Error::BadRequest(format!("Invalid device_public_key: {}", e)))?;
-        bytes
+        payload.device_public_key.trim().to_string()
     };
+    let device_pk_bytes = hex::decode(&device_pk_hex)
+        .map_err(|_| Error::BadRequest("Invalid device_public_key hex".to_string()))?;
+    crypto::HybridVerifyingKey::from_bytes(&device_pk_bytes)
+        .map_err(|e| Error::BadRequest(format!("Invalid device_public_key: {}", e)))?;
+
+    let device_kem_pk_hex = payload.device_kem_public_key.trim().to_string();
+    let device_kem_pk_bytes = hex::decode(&device_kem_pk_hex)
+        .map_err(|_| Error::BadRequest("Invalid device_kem_public_key hex".to_string()))?;
+    crypto::HybridKemPublicKey::from_bytes(&device_kem_pk_bytes)
+        .map_err(|e| Error::BadRequest(format!("Invalid device_kem_public_key: {}", e)))?;
 
     let rev_pk_bytes = if payload.revocation_authority_pk.trim().is_empty() {
         return Err(Error::BadRequest(
@@ -156,6 +163,27 @@ pub async fn register_identity(
         sig_hdr,
     )?;
 
+    // 3b. Verify revocation_authority_pk registration proof over identity + device signing + KEM keys
+    let reg_proof_bytes = hex::decode(payload.registration_proof.trim())
+        .map_err(|_| Error::BadRequest("Invalid registration_proof hex".to_string()))?;
+    let reg_proof_msg = format!(
+        "REGISTER_IDENTITY|{}|{}|{}|{}|{}",
+        payload.username, normalized_device_id, device_pk_hex, device_kem_pk_hex, ts_hdr
+    );
+    if !verify_signature(&reg_proof_msg, &rev_pk_bytes, &reg_proof_bytes) {
+        return Err(Error::Auth(
+            "Invalid revocation-authority registration proof".to_string(),
+        ));
+    }
+    let replay_key = hex::encode(crypto::hmac::sha512(
+        &[b"reg-identity:".as_slice(), &reg_proof_bytes].concat(),
+    ));
+    if !state.record_replay_token(&replay_key) {
+        return Err(Error::Auth(
+            "Replayed identity registration proof rejected".to_string(),
+        ));
+    }
+
     let username = payload.username.clone();
     let name = trimmed_name.to_string();
     let device_id_arg = normalized_device_id.to_string();
@@ -170,6 +198,7 @@ pub async fn register_identity(
                 &root_pk_bytes,
                 &device_id_arg,
                 &device_pk_bytes,
+                &device_kem_pk_bytes,
                 device_name.as_deref(),
                 node_id.as_deref(),
                 &rev_pk_bytes,
@@ -384,7 +413,10 @@ pub async fn rotate_revocation_key(
     if payload.old_epoch != rec.revocation_epoch
         || payload.new_epoch != payload.old_epoch.saturating_add(1)
     {
-        return Err(Error::Conflict("Stale revocation epoch".to_string()));
+        return Err(Error::RevocationEpochStale {
+            message: "Stale revocation epoch".to_string(),
+            current_epoch: rec.revocation_epoch,
+        });
     }
 
     let old_rev_pk = rec
@@ -427,19 +459,87 @@ pub async fn rotate_revocation_key(
         ));
     }
 
+    let new_rev_salt = hex::decode(payload.new_rev_salt_hex.trim())
+        .map_err(|_| Error::BadRequest("Invalid new_rev_salt_hex".to_string()))?;
+    let rotation_blob = serde_json::to_vec(&serde_json::json!({
+        "user_id": payload.user_id,
+        "old_epoch": payload.old_epoch,
+        "new_epoch": payload.new_epoch,
+        "old_pk": old_rev_pk,
+        "new_pk": new_rev_pk_bytes,
+        "new_revocation_salt": new_rev_salt,
+        "signer_type": payload.signer_type,
+        "timestamp": payload.timestamp,
+        "signature": sig_bytes,
+    }))
+    .map_err(|e| Error::Internal(format!("Failed to serialize rotation_blob: {e}")))?;
+
     let identity_id = auth.identity_id;
     let old_epoch = payload.old_epoch;
     let new_epoch = payload.new_epoch;
     let rotated = state
         .db_call(move |db| {
-            db.rotate_revocation_key(&identity_id, old_epoch, new_epoch, &new_rev_pk_bytes)
+            db.rotate_revocation_key(
+                &identity_id,
+                old_epoch,
+                new_epoch,
+                &new_rev_pk_bytes,
+                &rotation_blob,
+            )
         })
         .await?;
     if !rotated {
-        return Err(Error::Conflict("Stale revocation epoch".to_string()));
+        return Err(Error::RevocationEpochStale {
+            message: "Stale revocation epoch".to_string(),
+            current_epoch: rec.revocation_epoch,
+        });
     }
 
     Ok(StatusCode::OK)
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct RevocationRotationsQuery {
+    #[serde(default)]
+    pub after_epoch: u64,
+}
+
+/// `GET /identities/{identity_id}/revocation-rotations?after_epoch=E`
+pub async fn get_revocation_rotations(
+    State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(target_identity_id): Path<String>,
+    Query(query): Query<RevocationRotationsQuery>,
+) -> Result<impl IntoResponse> {
+    let _auth = authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+
+    let after_epoch = query.after_epoch;
+    let rows = state
+        .db_call(move |db| db.get_revocation_rotations_after_epoch(&target_identity_id, after_epoch))
+        .await?;
+    let rotations = rows
+        .into_iter()
+        .map(|r| RevocationRotationRecord {
+            identity_id: r.identity_id,
+            old_epoch: r.old_epoch,
+            new_epoch: r.new_epoch,
+            rotation_blob: r.rotation_blob,
+            created_at: r.created_at,
+        })
+        .collect();
+    Ok(Protobuf(RevocationRotationsList { rotations }))
 }
 
 pub async fn register_sss_key(

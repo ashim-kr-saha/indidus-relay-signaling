@@ -1,3 +1,4 @@
+pub mod attachments_db;
 pub mod audit;
 pub mod auth;
 pub mod collections;

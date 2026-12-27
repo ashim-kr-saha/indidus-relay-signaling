@@ -22,6 +22,28 @@ pub enum Error {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Epoch stale: {message}")]
+    EpochStale {
+        message: String,
+        current_epoch: u64,
+        current_through_seq: u64,
+        rotation_generation: u64,
+    },
+
+    #[error("CAS conflict: {message}")]
+    CasConflict {
+        message: String,
+        current_epoch: u64,
+        current_through_seq: u64,
+        rotation_generation: u64,
+    },
+
+    #[error("Revocation epoch stale: {message}")]
+    RevocationEpochStale {
+        message: String,
+        current_epoch: u64,
+    },
+
     #[error("Too many requests: {0}")]
     TooManyRequests(String),
 
@@ -37,21 +59,107 @@ pub enum Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let (status, error_message) = match self {
-            Error::Db(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-            Error::Auth(e) => (StatusCode::UNAUTHORIZED, e),
-            Error::DeviceRevoked(e) => (StatusCode::FORBIDDEN, e),
-            Error::Conflict(e) => (StatusCode::CONFLICT, e),
-            Error::TooManyRequests(e) => (StatusCode::TOO_MANY_REQUESTS, e),
-            Error::Internal(e) => (StatusCode::INTERNAL_SERVER_ERROR, e),
-            Error::NotFound => (StatusCode::NOT_FOUND, "Not found".to_string()),
-            Error::BadRequest(e) => (StatusCode::BAD_REQUEST, e),
+        let (status, body) = match self {
+            Error::Db(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorResponse {
+                    message: e.to_string(),
+                    ..Default::default()
+                },
+            ),
+            Error::Auth(e) => (
+                StatusCode::UNAUTHORIZED,
+                ErrorResponse {
+                    message: e,
+                    ..Default::default()
+                },
+            ),
+            Error::DeviceRevoked(e) => (
+                StatusCode::FORBIDDEN,
+                ErrorResponse {
+                    message: e,
+                    ..Default::default()
+                },
+            ),
+            Error::Conflict(e) => (
+                StatusCode::CONFLICT,
+                ErrorResponse {
+                    message: e,
+                    ..Default::default()
+                },
+            ),
+            Error::EpochStale {
+                message,
+                current_epoch,
+                current_through_seq,
+                rotation_generation,
+            } => (
+                StatusCode::CONFLICT,
+                ErrorResponse {
+                    message,
+                    code: Some("EPOCH_STALE".to_string()),
+                    current_epoch: Some(current_epoch),
+                    current_through_seq: Some(current_through_seq),
+                    rotation_generation: Some(rotation_generation),
+                },
+            ),
+            Error::CasConflict {
+                message,
+                current_epoch,
+                current_through_seq,
+                rotation_generation,
+            } => (
+                StatusCode::CONFLICT,
+                ErrorResponse {
+                    message,
+                    code: Some("CAS_CONFLICT".to_string()),
+                    current_epoch: Some(current_epoch),
+                    current_through_seq: Some(current_through_seq),
+                    rotation_generation: Some(rotation_generation),
+                },
+            ),
+            Error::RevocationEpochStale {
+                message,
+                current_epoch,
+            } => (
+                StatusCode::CONFLICT,
+                ErrorResponse {
+                    message,
+                    code: Some("REVOCATION_EPOCH_STALE".to_string()),
+                    current_epoch: Some(current_epoch),
+                    ..Default::default()
+                },
+            ),
+            Error::TooManyRequests(e) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorResponse {
+                    message: e,
+                    ..Default::default()
+                },
+            ),
+            Error::Internal(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorResponse {
+                    message: e,
+                    ..Default::default()
+                },
+            ),
+            Error::NotFound => (
+                StatusCode::NOT_FOUND,
+                ErrorResponse {
+                    message: "Not found".to_string(),
+                    ..Default::default()
+                },
+            ),
+            Error::BadRequest(e) => (
+                StatusCode::BAD_REQUEST,
+                ErrorResponse {
+                    message: e,
+                    ..Default::default()
+                },
+            ),
         };
 
-        let body = Protobuf(ErrorResponse {
-            message: error_message,
-        });
-
-        (status, body).into_response()
+        (status, Protobuf(body)).into_response()
     }
 }

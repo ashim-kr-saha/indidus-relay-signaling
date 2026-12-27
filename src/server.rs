@@ -1,12 +1,12 @@
-use crate::{Config, Error, Result, db::Db, viewer};
+use crate::{Config, Error, Result, attachments_db::AttachmentsDb, db::Db, viewer};
 use dashmap::DashMap;
 use tokio::sync::mpsc;
 
 use axum::{
     Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post, put},
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use std::net::SocketAddr;
@@ -30,6 +30,7 @@ pub struct TlsVerifiedClientCert(pub Option<VerifiedClientCertInfo>);
 pub struct AppState {
     pub config: Config,
     pub db: Db,
+    pub attachments_db: AttachmentsDb,
     pub peers: DashMap<String, mpsc::Sender<crate::signaling::OutboundFrame>>,
     pub pairing_sessions: mini_moka::sync::Cache<String, crate::pairing::PairingCodeSlot>,
     pub pairing_lock: std::sync::Mutex<()>,
@@ -56,6 +57,9 @@ impl AppState {
 
     pub fn new(config: Config) -> anyhow::Result<Self> {
         let db = Db::open(&config.database.path)?;
+        let attachments_path = config.database.resolved_attachments_path();
+        let attachments_db =
+            AttachmentsDb::open(&attachments_path, config.database.attachments_pool_max_size)?;
         let prometheus_handle = match PrometheusBuilder::new().install_recorder() {
             Ok(h) => h,
             Err(_) => PrometheusBuilder::new().build_recorder().handle(),
@@ -89,6 +93,7 @@ impl AppState {
         Ok(Self {
             config,
             db,
+            attachments_db,
             peers: DashMap::new(),
             pairing_sessions,
             pairing_lock: std::sync::Mutex::new(()),
@@ -111,11 +116,40 @@ impl AppState {
             .map_err(|e| Error::Internal(format!("DB task error: {}", e)))?
             .map_err(|e| Error::Internal(e.to_string()))
     }
+
+    pub async fn db_call_result<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&Db) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || f(&db))
+            .await
+            .map_err(|e| Error::Internal(format!("DB task error: {}", e)))?
+    }
+
+    pub async fn attachments_call<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&AttachmentsDb) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let adb = self.attachments_db.clone();
+        tokio::task::spawn_blocking(move || f(&adb))
+            .await
+            .map_err(|e| Error::Internal(format!("Attachments DB task error: {}", e)))?
+    }
 }
 
 pub fn create_app(state: Arc<AppState>) -> Router {
-    let mut router = Router::new()
+    let chunk_body_limit = state
+        .config
+        .relay
+        .attachment_chunk_bytes
+        .saturating_add(64 * 1024);
+
+    let base_router = Router::new()
         .route("/health", get(health_check))
+        .route("/capabilities", get(crate::collections::get_capabilities))
         .route(
             "/friends/accept/{username}",
             post(crate::friends::accept_friend_request),
@@ -139,194 +173,144 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/pkg/{*path}", get(viewer::static_handler))
         .route("/metrics", get(metrics_handler));
 
-    let governor_config = if state.config.rate_limit.enabled {
+    let chunk_upload_route = Router::new()
+        .route(
+            "/collections/{id}/attachments/{att_id}/chunks/{index}",
+            put(crate::collections::put_attachment_chunk)
+                .get(crate::collections::get_attachment_chunk),
+        )
+        .layer(DefaultBodyLimit::max(chunk_body_limit));
+
+    let mut api_router = Router::new()
+        .route(
+            "/identities/verify-key",
+            post(crate::auth::verify_identity_key),
+        )
+        .route(
+            "/identities/rotate-revocation-key",
+            post(crate::auth::rotate_revocation_key),
+        )
+        .route("/identities/sss-key", post(crate::auth::register_sss_key))
+        .route(
+            "/identities/{identity_id}/revocation-rotations",
+            get(crate::auth::get_revocation_rotations),
+        )
+        .route("/register", post(crate::auth::register_identity))
+        .route(
+            "/identities/me/name",
+            patch(crate::auth::update_identity_name),
+        )
+        .route(
+            "/devices",
+            post(crate::devices::register_device).get(crate::devices::list_devices),
+        )
+        .route(
+            "/devices/verify-active",
+            post(crate::devices::verify_active_device),
+        )
+        .route("/devices/{id}/revoke", post(crate::devices::revoke_device))
+        .route("/devices/{id}/wipe-ack", post(crate::devices::wipe_ack))
+        .route(
+            "/friends",
+            post(crate::friends::send_friend_request).get(crate::friends::list_friends),
+        )
+        .route("/collections", post(crate::collections::create_collection))
+        .route(
+            "/collections/invites",
+            post(crate::collections::invite_to_collection)
+                .get(crate::collections::list_collection_invites),
+        )
+        .route(
+            "/collections/invites/{id}",
+            delete(crate::collections::cancel_collection_invite),
+        )
+        .route(
+            "/collections/invites/{id}/accept",
+            post(crate::collections::accept_collection_invite),
+        )
+        .route(
+            "/collections/invites/{id}/approve",
+            post(crate::collections::approve_collection_invite),
+        )
+        .route(
+            "/collections/invites/{id}/decline",
+            post(crate::collections::decline_collection_invite),
+        )
+        .route(
+            "/collections/{id}/members",
+            get(crate::collections::list_collection_members),
+        )
+        .route(
+            "/collections/{id}/members/{member_id}",
+            delete(crate::collections::remove_collection_member)
+                .patch(crate::collections::update_collection_member_role),
+        )
+        .route(
+            "/collections/{id}/envelopes",
+            get(crate::collections::get_collection_envelopes)
+                .put(crate::collections::put_collection_envelopes),
+        )
+        .route(
+            "/collections/{id}/ops",
+            post(crate::collections::post_collection_ops)
+                .get(crate::collections::get_collection_ops),
+        )
+        .route(
+            "/collections/{id}/snapshot",
+            put(crate::collections::put_collection_snapshot)
+                .get(crate::collections::get_collection_snapshot),
+        )
+        .route(
+            "/collections/{id}/tombstone",
+            post(crate::collections::tombstone_collection),
+        )
+        .route(
+            "/collections/{id}/attachments/init",
+            post(crate::collections::init_collection_attachment),
+        )
+        .route(
+            "/collections/{id}/attachments/{att_id}/status",
+            get(crate::collections::get_attachment_status),
+        )
+        .route(
+            "/collections/{id}/attachments/{att_id}/complete",
+            post(crate::collections::complete_collection_attachment),
+        )
+        .route(
+            "/collections/{id}/attachments/{att_id}",
+            delete(crate::collections::delete_collection_attachment),
+        )
+        .route("/pairing/codes", post(crate::pairing::create_pairing_code))
+        .route(
+            "/pairing/codes/resolve",
+            post(crate::pairing::resolve_pairing_code),
+        )
+        .route(
+            "/pairing/codes/{lookup_id}/confirm",
+            post(crate::pairing::submit_pake_confirm).get(crate::pairing::poll_pake_confirm),
+        )
+        .route(
+            "/pairing/codes/{lookup_id}",
+            delete(crate::pairing::delete_pairing_code),
+        )
+        .merge(chunk_upload_route);
+
+    if state.config.rate_limit.enabled {
         let cfg = GovernorConfigBuilder::default()
             .key_extractor(PeerIpKeyExtractor)
             .per_second(state.config.rate_limit.requests_per_second as u64)
             .burst_size(state.config.rate_limit.burst_size)
             .finish()
             .map(Arc::new);
-        if cfg.is_none() {
+        if let Some(governor_config) = cfg {
+            api_router = api_router.layer(GovernorLayer::new(governor_config));
+        } else {
             tracing::warn!("Rate limit configuration invalid; skipping rate-limiting layers");
         }
-        cfg
-    } else {
-        None
-    };
-
-    if let Some(governor_config) = governor_config {
-        router = router
-            .route(
-                "/identities/verify-key",
-                post(crate::auth::verify_identity_key)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/identities/rotate-revocation-key",
-                post(crate::auth::rotate_revocation_key)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/identities/sss-key",
-                post(crate::auth::register_sss_key)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/register",
-                post(crate::auth::register_identity)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/identities/me/name",
-                axum::routing::patch(crate::auth::update_identity_name)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/devices",
-                post(crate::devices::register_device)
-                    .get(crate::devices::list_devices)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/devices/verify-active",
-                post(crate::devices::verify_active_device)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/devices/{id}/revoke",
-                post(crate::devices::revoke_device)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/devices/{id}/wipe-ack",
-                post(crate::devices::wipe_ack).layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/friends",
-                post(crate::friends::send_friend_request)
-                    .get(crate::friends::list_friends)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/collections/invites",
-                post(crate::collections::invite_to_collection)
-                    .get(crate::collections::list_collection_invites)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/collections/invites/{id}/accept",
-                post(crate::collections::accept_collection_invite)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/collections/{id}/members",
-                get(crate::collections::list_collection_members)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/collections/{id}/members/{member_id}",
-                delete(crate::collections::remove_collection_member)
-                    .patch(crate::collections::update_collection_member_role)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/collections/{id}/snapshot",
-                axum::routing::put(crate::collections::put_collection_snapshot)
-                    .get(crate::collections::get_collection_snapshot)
-                    .delete(crate::collections::delete_collection_snapshot)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/pairing/codes",
-                post(crate::pairing::create_pairing_code)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/pairing/codes/resolve",
-                post(crate::pairing::resolve_pairing_code)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/pairing/codes/{lookup_id}/confirm",
-                post(crate::pairing::submit_pake_confirm)
-                    .get(crate::pairing::poll_pake_confirm)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            )
-            .route(
-                "/pairing/codes/{lookup_id}",
-                delete(crate::pairing::delete_pairing_code)
-                    .layer(GovernorLayer::new(governor_config.clone())),
-            );
-    } else {
-        router = router
-            .route(
-                "/identities/verify-key",
-                post(crate::auth::verify_identity_key),
-            )
-            .route(
-                "/identities/rotate-revocation-key",
-                post(crate::auth::rotate_revocation_key),
-            )
-            .route("/identities/sss-key", post(crate::auth::register_sss_key))
-            .route("/register", post(crate::auth::register_identity))
-            .route(
-                "/identities/me/name",
-                axum::routing::patch(crate::auth::update_identity_name),
-            )
-            .route(
-                "/devices",
-                post(crate::devices::register_device).get(crate::devices::list_devices),
-            )
-            .route(
-                "/devices/verify-active",
-                post(crate::devices::verify_active_device),
-            )
-            .route("/devices/{id}/revoke", post(crate::devices::revoke_device))
-            .route("/devices/{id}/wipe-ack", post(crate::devices::wipe_ack))
-            .route(
-                "/friends",
-                post(crate::friends::send_friend_request).get(crate::friends::list_friends),
-            )
-            .route(
-                "/collections/invites",
-                post(crate::collections::invite_to_collection)
-                    .get(crate::collections::list_collection_invites),
-            )
-            .route(
-                "/collections/invites/{id}/accept",
-                post(crate::collections::accept_collection_invite),
-            )
-            .route(
-                "/collections/{id}/members",
-                get(crate::collections::list_collection_members),
-            )
-            .route(
-                "/collections/{id}/members/{member_id}",
-                delete(crate::collections::remove_collection_member)
-                    .patch(crate::collections::update_collection_member_role),
-            )
-            .route(
-                "/collections/{id}/snapshot",
-                axum::routing::put(crate::collections::put_collection_snapshot)
-                    .get(crate::collections::get_collection_snapshot)
-                    .delete(crate::collections::delete_collection_snapshot),
-            )
-            .route("/pairing/codes", post(crate::pairing::create_pairing_code))
-            .route(
-                "/pairing/codes/resolve",
-                post(crate::pairing::resolve_pairing_code),
-            )
-            .route(
-                "/pairing/codes/{lookup_id}/confirm",
-                post(crate::pairing::submit_pake_confirm).get(crate::pairing::poll_pake_confirm),
-            )
-            .route(
-                "/pairing/codes/{lookup_id}",
-                delete(crate::pairing::delete_pairing_code),
-            );
     }
 
-    router
+    base_router
+        .merge(api_router)
         .layer(axum::middleware::from_fn(
             |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
                 if req.extensions().get::<TlsVerifiedClientCert>().is_none() {
@@ -337,7 +321,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
             },
         ))
         .layer(TraceLayer::new_for_http())
-        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)) // 10MB global limit
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024)) // 10MB global limit
         .with_state(state)
 }
 
@@ -491,14 +475,37 @@ pub async fn run_with_listener(
     let state = Arc::new(AppState::new(config)?);
     let app = create_app(Arc::clone(&state));
 
-    // Background maintenance task (WAL checkpointing)
+    // Background maintenance task (WAL checkpointing + relay_attachments.db reclamation)
     let maintenance_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
         loop {
             interval.tick().await;
             if let Err(e) = maintenance_state.db_call(|db| db.checkpoint()).await {
                 tracing::error!("Database maintenance error: {}", e);
+            }
+            match maintenance_state
+                .db_call_result(|db| db.sweep_expired_uploading_and_list_live_attachments())
+                .await
+            {
+                Ok(live_ids) => {
+                    let adb_res = maintenance_state
+                        .attachments_call(move |adb| {
+                            let present = adb.distinct_attachment_ids()?;
+                            let orphans: Vec<String> = present
+                                .into_iter()
+                                .filter(|id| !live_ids.contains(id))
+                                .collect();
+                            adb.run_maintenance(&orphans)
+                        })
+                        .await;
+                    if let Err(e) = adb_res {
+                        tracing::error!("Attachments DB maintenance error: {}", e);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Attachment expiry sweep error: {}", e);
+                }
             }
         }
     });

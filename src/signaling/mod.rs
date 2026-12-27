@@ -9,8 +9,8 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use indidus_relay_proto::signaling::{
-    Answer, Candidate, ErrorMessage, InitSuccess, MailboxPush, Offer, PeerPresencePush,
-    SignalingMessage, signaling_message::Content,
+    Answer, Candidate, CollectionChangeKind, CollectionChangedPush, ErrorMessage, InitSuccess,
+    MailboxPush, Offer, PeerPresencePush, SignalingMessage, signaling_message::Content,
 };
 use prost::Message as _;
 use std::sync::Arc;
@@ -443,6 +443,57 @@ async fn handle_signaling_message(
             }
         }
         _ => {}
+    }
+}
+
+pub async fn broadcast_collection_change_to_devices(
+    state: &Arc<AppState>,
+    device_ids: &[String],
+    collection_id: &str,
+    epoch: u64,
+    seq: u64,
+    rotation_generation: u64,
+    kind: CollectionChangeKind,
+) {
+    let push = SignalingMessage {
+        content: Some(Content::CollectionChangedPush(CollectionChangedPush {
+            collection_id: collection_id.to_string(),
+            epoch,
+            seq,
+            rotation_generation,
+            kind: kind as i32,
+        })),
+    };
+    for device_id in device_ids {
+        if let Some(tx) = state.peers.get(device_id) {
+            let _ = tx.send(OutboundFrame::fire_and_forget(push.clone())).await;
+        }
+    }
+}
+
+pub async fn broadcast_collection_change(
+    state: &Arc<AppState>,
+    collection_id: &str,
+    epoch: u64,
+    seq: u64,
+    rotation_generation: u64,
+    kind: CollectionChangeKind,
+) {
+    let cid = collection_id.to_string();
+    if let Ok(device_ids) = state
+        .db_call(move |db| db.get_collection_active_device_ids(&cid))
+        .await
+    {
+        broadcast_collection_change_to_devices(
+            state,
+            &device_ids,
+            collection_id,
+            epoch,
+            seq,
+            rotation_generation,
+            kind,
+        )
+        .await;
     }
 }
 

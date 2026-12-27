@@ -15,7 +15,25 @@ message SignalingMessage {
         PeerPresencePush peer_presence_push = 9;
         DeviceStatusPush device_status_push = 10;
         WipeAckPush wipe_ack_push = 11;
+        CollectionChangedPush collection_changed_push = 12;
     }
+}
+
+enum CollectionChangeKind {
+    COLLECTION_CHANGE_KIND_UNSPECIFIED = 0;
+    COLLECTION_CHANGE_KIND_OPS = 1;
+    COLLECTION_CHANGE_KIND_SNAPSHOT = 2;
+    COLLECTION_CHANGE_KIND_MEMBER = 3;
+    COLLECTION_CHANGE_KIND_ROTATION_PENDING = 4;
+    COLLECTION_CHANGE_KIND_TOMBSTONE = 5;
+}
+
+message CollectionChangedPush {
+    string collection_id = 1;
+    uint64 epoch = 2;
+    uint64 seq = 3;
+    uint64 rotation_generation = 4;
+    CollectionChangeKind kind = 5;
 }
 
 message PeerPresencePush {
@@ -92,6 +110,7 @@ message DeviceInfo {
     string added_at = 9;
     optional string revoked_at = 10;
     optional string wipe_acked_at = 11;
+    string kem_public_key = 12;
 }
 
 message RegisterDeviceRequest {
@@ -103,6 +122,7 @@ message RegisterDeviceRequest {
     string device_id = 6;
     string timestamp = 7;
     string registration_proof = 8;
+    string kem_public_key = 9;
 }
 
 message RegisterDeviceResponse {
@@ -122,6 +142,8 @@ message RegisterIdentityRequest {
     string recovery_authority_pk = 10;
     optional string sss_recovery_pk = 11;
     uint64 revocation_epoch = 12;
+    string device_kem_public_key = 13;
+    string registration_proof = 14;
 }
 
 message UpdateIdentityNameRequest {
@@ -212,8 +234,10 @@ message MailboxResponse {
 message CollectionInviteRequest {
     string collection_id = 1;
     string invitee_username = 2;
-    string role = 3; // "owner", "custodian", "member"
+    string role = 3; // "owner", "admin", "editor", "viewer"
     bytes invite_ticket_blob = 4; // Signed PQC challenge ticket (zero CollectionKey)
+    string mode = 5; // "qr_single_use" | "direct_trusted"
+    optional string expires_at = 6;
 }
 
 message CollectionInviteResponse {
@@ -226,18 +250,33 @@ message CollectionInviteResponse {
     bytes invite_ticket_blob = 7;
     optional bytes acceptance_blob = 8;
     string inviter_name = 9;
+    string mode = 10;
+    string expires_at = 11;
+    optional string invitee_identity_id = 12;
+    optional string invitee_username = 13;
+    optional string invitee_name = 14;
 }
 
 message AcceptCollectionInviteRequest {
     bytes acceptance_blob = 1;
 }
 
+message ApproveCollectionInviteRequest {
+    repeated CollectionKeyEnvelope envelopes = 1;
+}
+
 message CollectionMemberResponse {
-    string user_id = 1;
+    string identity_id = 1;
     string username = 2;
     string role = 3;
     string joined_at = 4;
     string name = 5;
+    string status = 6;
+    bytes revocation_authority_pk = 7;
+    bytes recovery_authority_pk = 8;
+    optional bytes sss_recovery_pk = 9;
+    uint64 revocation_epoch = 10;
+    string updated_at = 11;
 }
 
 message CollectionInvitesList {
@@ -249,7 +288,60 @@ message CollectionMembersList {
 }
 
 message UpdateCollectionMemberRoleRequest {
-    string role = 1; // "owner", "custodian", "member"
+    string role = 1; // "owner", "admin", "editor", "viewer"
+}
+
+message CreateCollectionRequest {
+    string collection_id = 1; // canonical UUIDv4
+    bytes signature = 2;
+}
+
+message CollectionKeyEnvelope {
+    string collection_id = 1;
+    uint64 epoch = 2;
+    bytes epoch_key_fingerprint = 3;
+    string identity_id = 4;
+    string device_id = 5;
+    string sender_device_id = 6;
+    bytes sender_verifying_key = 7;
+    bytes wrapped_collection_key = 8;
+    string created_at = 9;
+}
+
+message CollectionKeyEnvelopesList {
+    repeated CollectionKeyEnvelope envelopes = 1;
+}
+
+message CollectionOp {
+    string collection_id = 1;
+    uint64 epoch = 2;
+    uint64 seq = 3; // 0 on submit; assigned by relay
+    string op_id = 4;
+    string signer_identity_id = 5;
+    string signer_device_id = 6;
+    bytes epoch_key_fingerprint = 7;
+    bytes encrypted_op = 8;
+    bytes signature = 9;
+    string created_at = 10;
+}
+
+message CollectionOpsBatch {
+    repeated CollectionOp ops = 1;
+}
+
+message CollectionOpsResponse {
+    repeated CollectionOp ops = 1;
+    uint64 current_epoch = 2;
+    uint64 latest_seq = 3;
+}
+
+message CollectionTombstone {
+    string collection_id = 1;
+    string deleted_by_identity_id = 2;
+    string deleted_by_device_id = 3;
+    bytes tombstone_blob = 4;
+    bytes signature = 5;
+    string deleted_at = 6;
 }
 
 message CollectionEpochSnapshot {
@@ -261,6 +353,67 @@ message CollectionEpochSnapshot {
     bytes snapshot_blob = 6;
     bytes signature = 7;
     string created_at = 8;
+    uint64 parent_epoch = 9;
+    uint64 parent_through_seq = 10;
+    uint64 rotation_generation = 11;
+    bytes epoch_key_fingerprint = 12;
+    uint64 through_seq = 13;
+    bool rotation_pending = 14;
+    string signer_identity_id = 15;
+}
+
+message RelayCapabilitiesResponse {
+    uint32 schema_version = 1;
+    uint64 max_attachment_bytes = 2;
+    uint64 max_collection_attachment_bytes = 3;
+    uint64 attachment_chunk_bytes = 4;
+    uint64 max_snapshot_bytes = 5;
+}
+
+message RevocationRotationRecord {
+    string identity_id = 1;
+    uint64 old_epoch = 2;
+    uint64 new_epoch = 3;
+    bytes rotation_blob = 4;
+    string created_at = 5;
+}
+
+message RevocationRotationsList {
+    repeated RevocationRotationRecord rotations = 1;
+}
+
+message AttachmentInitRequest {
+    string attachment_id = 1;
+    string item_id = 2;
+    uint64 epoch = 3;
+    bytes epoch_key_fingerprint = 4;
+    bytes wrapped_attachment_key = 5;
+    bytes encrypted_metadata = 6;
+    uint64 total_bytes = 7;
+    uint32 total_chunks = 8;
+}
+
+message AttachmentInitResponse {
+    string attachment_id = 1;
+    uint32 chunk_size = 2;
+    string expires_at = 3;
+}
+
+message AttachmentStatusResponse {
+    string attachment_id = 1;
+    string status = 2;
+    repeated uint32 committed_indices = 3;
+    uint32 total_chunks = 4;
+}
+
+message AttachmentChunkUploadRequest {
+    bytes ciphertext = 1;
+    bytes sha256 = 2;
+}
+
+message AttachmentChunkResponse {
+    uint32 chunk_index = 1;
+    bytes sha256 = 2;
 }
 
 message FriendRequest {
@@ -318,4 +471,8 @@ message AuditLogsList {
 
 message ErrorResponse {
     string message = 1;
+    optional string code = 2; // "EPOCH_STALE" | "CAS_CONFLICT" | "REVOCATION_EPOCH_STALE"
+    optional uint64 current_epoch = 3;
+    optional uint64 current_through_seq = 4;
+    optional uint64 rotation_generation = 5;
 }

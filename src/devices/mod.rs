@@ -14,9 +14,9 @@ use axum::{
 };
 use chrono::Utc;
 use indidus_relay_proto::signaling::{
-    DeviceInfo, DeviceListResponse, DeviceStatusPush, ErrorMessage, MailboxPush,
-    RegisterDeviceRequest, RegisterDeviceResponse, RevokeDeviceRelayRequest, SignalingMessage,
-    WipeAckPush, WipeAckRequest, signaling_message::Content,
+    CollectionChangeKind, DeviceInfo, DeviceListResponse, DeviceStatusPush, ErrorMessage,
+    MailboxPush, RegisterDeviceRequest, RegisterDeviceResponse, RevokeDeviceRelayRequest,
+    SignalingMessage, WipeAckPush, WipeAckRequest, signaling_message::Content,
 };
 use prost::Message;
 use std::sync::Arc;
@@ -88,10 +88,17 @@ pub async fn register_device(
         return Err(Error::Auth("Device registration expired".to_string()));
     }
 
-    let pk_bytes = hex::decode(payload.public_key.trim())
+    let pk_hex = payload.public_key.trim().to_string();
+    let pk_bytes = hex::decode(&pk_hex)
         .map_err(|_| Error::BadRequest("Invalid public key hex".to_string()))?;
     crypto::HybridVerifyingKey::from_bytes(&pk_bytes)
         .map_err(|e| Error::BadRequest(format!("Invalid hybrid device public key: {e}")))?;
+
+    let kem_pk_hex = payload.kem_public_key.trim().to_string();
+    let kem_pk_bytes = hex::decode(&kem_pk_hex)
+        .map_err(|_| Error::BadRequest("Invalid kem_public_key hex".to_string()))?;
+    crypto::HybridKemPublicKey::from_bytes(&kem_pk_bytes)
+        .map_err(|e| Error::BadRequest(format!("Invalid hybrid device kem_public_key: {e}")))?;
 
     let id_input = payload.identity_id.clone();
     let rec = state
@@ -126,11 +133,8 @@ pub async fn register_device(
     let sig_bytes = hex::decode(payload.registration_proof.trim())
         .map_err(|_| Error::BadRequest("Invalid registration_proof hex".to_string()))?;
     let proof_msg = format!(
-        "REGISTER_DEVICE|{}|{}|{}|{}",
-        payload.identity_id,
-        device_id,
-        payload.public_key.trim(),
-        payload.timestamp
+        "REGISTER_DEVICE|{}|{}|{}|{}|{}",
+        payload.identity_id, device_id, pk_hex, kem_pk_hex, payload.timestamp
     );
     if !crate::auth::verify_signature(&proof_msg, &rev_pk, &sig_bytes) {
         return Err(Error::Auth(
@@ -171,6 +175,7 @@ pub async fn register_device(
                 &did,
                 &iid,
                 &pk_bytes,
+                &kem_pk_bytes,
                 d_name.as_deref(),
                 proto_ver,
                 d_node.as_deref(),
@@ -180,6 +185,25 @@ pub async fn register_device(
 
     match outcome {
         DeviceRegistrationResult::Created | DeviceRegistrationResult::AlreadyExistsSameIdentity => {
+            if matches!(outcome, DeviceRegistrationResult::Created) {
+                let iid_notify = rec.id.clone();
+                if let Ok(affected) = state
+                    .db_call(move |db| db.get_affected_collections_for_identity(&iid_notify))
+                    .await
+                {
+                    for (col_id, epoch, rot_gen) in affected {
+                        crate::signaling::broadcast_collection_change(
+                            &state,
+                            &col_id,
+                            epoch,
+                            0,
+                            rot_gen,
+                            CollectionChangeKind::Member,
+                        )
+                        .await;
+                    }
+                }
+            }
             Ok((
                 StatusCode::CREATED,
                 Protobuf(RegisterDeviceResponse { id: device_id }),
@@ -234,6 +258,7 @@ pub async fn list_devices(
             added_at: d.added_at,
             revoked_at: d.revoked_at,
             wipe_acked_at: d.wipe_acked_at,
+            kem_public_key: d.kem_public_key,
         })
         .collect();
 
@@ -346,6 +371,25 @@ pub async fn revoke_device(
         .await?;
     if !revoked {
         return Err(Error::NotFound);
+    }
+
+    // Notify affected collections so the next online Owner/Admin rotates keys.
+    let iid_cols = auth.identity_id.clone();
+    if let Ok(affected) = state
+        .db_call(move |db| db.get_affected_collections_for_identity(&iid_cols))
+        .await
+    {
+        for (col_id, epoch, rot_gen) in affected {
+            crate::signaling::broadcast_collection_change(
+                &state,
+                &col_id,
+                epoch,
+                0,
+                rot_gen,
+                CollectionChangeKind::RotationPending,
+            )
+            .await;
+        }
     }
 
     // Deliver rotation_chain + RemoteWipeCommand immediately if target is online, then sever its WS.

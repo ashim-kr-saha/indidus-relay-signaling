@@ -35,6 +35,8 @@ impl Default for Config {
             },
             database: DatabaseConfig {
                 path: "signaling.db".to_string(),
+                attachments_path: None,
+                attachments_pool_max_size: default_attachments_pool_max_size(),
             },
             auth: AuthConfig {
                 registration_difficulty: 16,
@@ -47,6 +49,10 @@ impl Default for Config {
                 storage_path: "./data/shares".to_string(),
                 max_share_size: 10 * 1024 * 1024, // 10MB
                 default_ttl: 3600,                // 1 hour
+                max_attachment_bytes: default_max_attachment_bytes(),
+                max_collection_attachment_bytes: default_max_collection_attachment_bytes(),
+                attachment_chunk_bytes: default_attachment_chunk_bytes(),
+                max_snapshot_bytes: default_max_snapshot_bytes(),
             },
             gate: GateConfig::default(),
             tls: TlsConfig::default(),
@@ -61,9 +67,48 @@ pub struct ServerConfig {
     pub port: u16,
 }
 
+fn default_attachments_pool_max_size() -> u32 {
+    4
+}
+
+fn default_max_attachment_bytes() -> usize {
+    10 * 1024 * 1024 // 10 MiB
+}
+
+fn default_max_collection_attachment_bytes() -> usize {
+    100 * 1024 * 1024 // 100 MiB
+}
+
+fn default_attachment_chunk_bytes() -> usize {
+    512 * 1024 // 512 KiB
+}
+
+fn default_max_snapshot_bytes() -> usize {
+    5 * 1024 * 1024 // 5 MiB
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     pub path: String,
+    #[serde(default)]
+    pub attachments_path: Option<String>,
+    #[serde(default = "default_attachments_pool_max_size")]
+    pub attachments_pool_max_size: u32,
+}
+
+impl DatabaseConfig {
+    pub fn resolved_attachments_path(&self) -> std::path::PathBuf {
+        if let Some(ref p) = self.attachments_path
+            && !p.trim().is_empty()
+        {
+            return std::path::PathBuf::from(p.trim());
+        }
+        let primary = Path::new(&self.path);
+        match primary.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("relay_attachments.db"),
+            _ => std::path::PathBuf::from("relay_attachments.db"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +127,14 @@ pub struct RelayConfig {
     pub storage_path: String,
     pub max_share_size: usize,
     pub default_ttl: u64,
+    #[serde(default = "default_max_attachment_bytes")]
+    pub max_attachment_bytes: usize,
+    #[serde(default = "default_max_collection_attachment_bytes")]
+    pub max_collection_attachment_bytes: usize,
+    #[serde(default = "default_attachment_chunk_bytes")]
+    pub attachment_chunk_bytes: usize,
+    #[serde(default = "default_max_snapshot_bytes")]
+    pub max_snapshot_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +196,41 @@ impl Config {
             && !gate_url.is_empty()
         {
             cfg.gate.gate_url = Some(gate_url);
+        }
+        if let Ok(att_path) = std::env::var("INDIDUS_ATTACHMENTS_DB_PATH")
+            && !att_path.trim().is_empty()
+        {
+            cfg.database.attachments_path = Some(att_path.trim().to_string());
+        }
+        if let Ok(val) = std::env::var("INDIDUS_ATTACHMENTS_POOL_MAX_SIZE")
+            && let Ok(parsed) = val.trim().parse::<u32>()
+            && parsed > 0
+        {
+            cfg.database.attachments_pool_max_size = parsed;
+        }
+        if let Ok(val) = std::env::var("INDIDUS_MAX_ATTACHMENT_BYTES")
+            && let Ok(parsed) = val.trim().parse::<usize>()
+            && parsed > 0
+        {
+            cfg.relay.max_attachment_bytes = parsed;
+        }
+        if let Ok(val) = std::env::var("INDIDUS_MAX_COLLECTION_ATTACHMENT_BYTES")
+            && let Ok(parsed) = val.trim().parse::<usize>()
+            && parsed > 0
+        {
+            cfg.relay.max_collection_attachment_bytes = parsed;
+        }
+        if let Ok(val) = std::env::var("INDIDUS_ATTACHMENT_CHUNK_BYTES")
+            && let Ok(parsed) = val.trim().parse::<usize>()
+            && parsed > 0
+        {
+            cfg.relay.attachment_chunk_bytes = parsed;
+        }
+        if let Ok(val) = std::env::var("INDIDUS_MAX_SNAPSHOT_BYTES")
+            && let Ok(parsed) = val.trim().parse::<usize>()
+            && parsed > 0
+        {
+            cfg.relay.max_snapshot_bytes = parsed;
         }
         Ok(cfg)
     }
