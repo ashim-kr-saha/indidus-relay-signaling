@@ -410,6 +410,13 @@ pub async fn rotate_revocation_key(
         .await?
         .ok_or(Error::NotFound)?;
 
+    let uid_trimmed = payload.user_id.trim();
+    if uid_trimmed.is_empty() || uid_trimmed.len() > 128 || uid_trimmed.contains('|') {
+        return Err(Error::BadRequest(
+            "Rotation request user_id must be 1..=128 chars without '|'".to_string(),
+        ));
+    }
+
     if payload.old_epoch != rec.revocation_epoch
         || payload.new_epoch != payload.old_epoch.saturating_add(1)
     {
@@ -514,7 +521,7 @@ pub async fn get_revocation_rotations(
     Path(target_identity_id): Path<String>,
     Query(query): Query<RevocationRotationsQuery>,
 ) -> Result<impl IntoResponse> {
-    let _auth = authenticate_device(
+    let auth = authenticate_device(
         &state,
         &client_cert,
         &headers,
@@ -524,6 +531,19 @@ pub async fn get_revocation_rotations(
         false,
     )
     .await?;
+
+    if auth.identity_id != target_identity_id {
+        let caller_id = auth.identity_id.clone();
+        let target_check = target_identity_id.clone();
+        let allowed = state
+            .db_call(move |db| db.can_read_revocation_rotations(&caller_id, &target_check))
+            .await?;
+        if !allowed {
+            return Err(Error::Auth(
+                "Not authorized to view another identity's revocation rotations".to_string(),
+            ));
+        }
+    }
 
     let after_epoch = query.after_epoch;
     let rows = state
@@ -576,8 +596,18 @@ pub async fn register_sss_key(
         .await?
         .ok_or(Error::NotFound)?;
 
+    let uid_trimmed = payload.user_id.trim();
+    if uid_trimmed.is_empty() || uid_trimmed.len() > 128 || uid_trimmed.contains('|') {
+        return Err(Error::BadRequest(
+            "SSS key registration user_id must be 1..=128 chars without '|'".to_string(),
+        ));
+    }
+
     if payload.epoch != rec.revocation_epoch {
-        return Err(Error::Conflict("Stale revocation epoch".to_string()));
+        return Err(Error::RevocationEpochStale {
+            message: "Stale revocation epoch".to_string(),
+            current_epoch: rec.revocation_epoch,
+        });
     }
     let rev_pk = rec
         .revocation_authority_pk

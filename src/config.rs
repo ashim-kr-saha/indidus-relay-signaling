@@ -137,11 +137,23 @@ pub struct RelayConfig {
     pub max_snapshot_bytes: usize,
 }
 
+fn default_attachment_requests_per_second() -> u32 {
+    20
+}
+
+fn default_attachment_burst_size() -> u32 {
+    60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RateLimitConfig {
     pub enabled: bool,
     pub requests_per_second: u32,
     pub burst_size: u32,
+    #[serde(default = "default_attachment_requests_per_second")]
+    pub attachment_requests_per_second: u32,
+    #[serde(default = "default_attachment_burst_size")]
+    pub attachment_burst_size: u32,
     pub max_concurrent_connections: Option<usize>,
 }
 
@@ -151,6 +163,8 @@ impl Default for RateLimitConfig {
             enabled: true,
             requests_per_second: 1,
             burst_size: 5,
+            attachment_requests_per_second: default_attachment_requests_per_second(),
+            attachment_burst_size: default_attachment_burst_size(),
             max_concurrent_connections: Some(50_000), // Default safe limit for 4GB RAM
         }
     }

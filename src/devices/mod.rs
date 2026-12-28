@@ -168,6 +168,8 @@ pub async fn register_device(
     let d_name = payload.name.clone();
     let d_node = payload.node_id.clone();
     let proto_ver = payload.protocol_version;
+    let proof_for_db = (payload.identity_id == rec.id).then_some(sig_bytes);
+    let ts_for_db = (payload.identity_id == rec.id).then_some(payload.timestamp.clone());
 
     let outcome = state
         .db_call(move |db| {
@@ -179,6 +181,8 @@ pub async fn register_device(
                 d_name.as_deref(),
                 proto_ver,
                 d_node.as_deref(),
+                proof_for_db.as_deref(),
+                ts_for_db.as_deref(),
             )
         })
         .await?;
@@ -312,6 +316,17 @@ pub async fn revoke_device(
         ));
     }
 
+    if wipe_cmd.identity_id != auth.identity_id
+        || wipe_cmd.revoker_device_id != auth.device_id
+        || wipe_cmd.user_id.trim().is_empty()
+        || wipe_cmd.user_id != payload.user_id
+    {
+        return Err(Error::Auth(
+            "remote_wipe_command identity/user/revoker fields do not match authenticated caller"
+                .to_string(),
+        ));
+    }
+
     let id_lookup = auth.identity_id.clone();
     let rec = state
         .db_call(move |db| db.get_identity_record_by_id(&id_lookup))
@@ -433,7 +448,7 @@ pub async fn revoke_device(
             })),
         };
         for sibling_id in siblings {
-            if let Some(tx) = state.peers.get(&sibling_id) {
+            if let Some(tx) = state.peers.get(&sibling_id).map(|e| e.value().clone()) {
                 let _ = tx.send(OutboundFrame::fire_and_forget(push.clone())).await;
             }
         }
@@ -513,7 +528,7 @@ pub async fn wipe_ack(
             })),
         };
         for sibling_id in siblings {
-            if let Some(tx) = state.peers.get(&sibling_id) {
+            if let Some(tx) = state.peers.get(&sibling_id).map(|e| e.value().clone()) {
                 let _ = tx.send(OutboundFrame::fire_and_forget(push.clone())).await;
             }
         }

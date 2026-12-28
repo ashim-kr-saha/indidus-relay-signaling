@@ -333,6 +333,7 @@ message CollectionOpsResponse {
     repeated CollectionOp ops = 1;
     uint64 current_epoch = 2;
     uint64 latest_seq = 3;
+    bool has_more = 4;
 }
 
 message CollectionTombstone {

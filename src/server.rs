@@ -173,13 +173,25 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/pkg/{*path}", get(viewer::static_handler))
         .route("/metrics", get(metrics_handler));
 
-    let chunk_upload_route = Router::new()
+    let mut chunk_upload_route = Router::new()
         .route(
             "/collections/{id}/attachments/{att_id}/chunks/{index}",
             put(crate::collections::put_attachment_chunk)
                 .get(crate::collections::get_attachment_chunk),
         )
         .layer(DefaultBodyLimit::max(chunk_body_limit));
+
+    if state.config.rate_limit.enabled {
+        let att_cfg = GovernorConfigBuilder::default()
+            .key_extractor(PeerIpKeyExtractor)
+            .per_second(state.config.rate_limit.attachment_requests_per_second.max(1) as u64)
+            .burst_size(state.config.rate_limit.attachment_burst_size.max(1))
+            .finish()
+            .map(Arc::new);
+        if let Some(governor_config) = att_cfg {
+            chunk_upload_route = chunk_upload_route.layer(GovernorLayer::new(governor_config));
+        }
+    }
 
     let mut api_router = Router::new()
         .route(
@@ -222,11 +234,16 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/collections/invites/{id}",
-            delete(crate::collections::cancel_collection_invite),
+            get(crate::collections::get_collection_invite)
+                .delete(crate::collections::cancel_collection_invite),
         )
         .route(
             "/collections/invites/{id}/accept",
             post(crate::collections::accept_collection_invite),
+        )
+        .route(
+            "/collections/invites/{id}/invitee-devices",
+            get(crate::collections::get_collection_invite_invitee_devices),
         )
         .route(
             "/collections/invites/{id}/approve",
@@ -262,7 +279,8 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         )
         .route(
             "/collections/{id}/tombstone",
-            post(crate::collections::tombstone_collection),
+            post(crate::collections::tombstone_collection)
+                .get(crate::collections::get_collection_tombstone),
         )
         .route(
             "/collections/{id}/attachments/init",
@@ -292,8 +310,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route(
             "/pairing/codes/{lookup_id}",
             delete(crate::pairing::delete_pairing_code),
-        )
-        .merge(chunk_upload_route);
+        );
 
     if state.config.rate_limit.enabled {
         let cfg = GovernorConfigBuilder::default()
@@ -311,6 +328,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
 
     base_router
         .merge(api_router)
+        .merge(chunk_upload_route)
         .layer(axum::middleware::from_fn(
             |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
                 if req.extensions().get::<TlsVerifiedClientCert>().is_none() {
@@ -476,9 +494,13 @@ pub async fn run_with_listener(
     let app = create_app(Arc::clone(&state));
 
     // Background maintenance task (WAL checkpointing + relay_attachments.db reclamation)
+    // Uses a one-tick grace set so an upload initiated between the relay.db snapshot and
+    // attachments_db scan is never deleted mid-flight.
     let maintenance_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+        let mut prev_orphans: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         loop {
             interval.tick().await;
             if let Err(e) = maintenance_state.db_call(|db| db.checkpoint()).await {
@@ -488,19 +510,32 @@ pub async fn run_with_listener(
                 .db_call_result(|db| db.sweep_expired_uploading_and_list_live_attachments())
                 .await
             {
-                Ok(live_ids) => {
+                Ok(live_keys) => {
+                    let prev_snapshot = std::mem::take(&mut prev_orphans);
                     let adb_res = maintenance_state
                         .attachments_call(move |adb| {
-                            let present = adb.distinct_attachment_ids()?;
-                            let orphans: Vec<String> = present
-                                .into_iter()
-                                .filter(|id| !live_ids.contains(id))
-                                .collect();
-                            adb.run_maintenance(&orphans)
+                            let present = adb.distinct_attachment_keys()?;
+                            let mut next_orphans = std::collections::HashSet::new();
+                            let mut confirmed_orphans = Vec::new();
+                            for key in present {
+                                if live_keys.contains(&key) {
+                                    continue;
+                                }
+                                if prev_snapshot.contains(&key) {
+                                    confirmed_orphans.push(key);
+                                } else {
+                                    next_orphans.insert(key);
+                                }
+                            }
+                            adb.run_maintenance(&confirmed_orphans)?;
+                            Ok(next_orphans)
                         })
                         .await;
-                    if let Err(e) = adb_res {
-                        tracing::error!("Attachments DB maintenance error: {}", e);
+                    match adb_res {
+                        Ok(next_orphans) => prev_orphans = next_orphans,
+                        Err(e) => {
+                            tracing::error!("Attachments DB maintenance error: {}", e);
+                        }
                     }
                 }
                 Err(e) => {

@@ -161,6 +161,8 @@ impl Db {
                 wipe_acked_at DATETIME,
                 revocation_proof BLOB,
                 wipe_ack_blob BLOB,
+                registration_proof BLOB,
+                registration_timestamp TEXT,
                 FOREIGN KEY(identity_id) REFERENCES identities(id)
             );
 
@@ -199,6 +201,8 @@ impl Db {
                 collection_id TEXT PRIMARY KEY,
                 created_by_identity_id TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                pending_rotation_generation INTEGER NOT NULL DEFAULT 0,
+                pending_rotation INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(created_by_identity_id) REFERENCES identities(id)
             );
 
@@ -214,6 +218,7 @@ impl Db {
                 joined_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (collection_id, identity_id),
+                FOREIGN KEY(collection_id) REFERENCES collections(collection_id) ON DELETE CASCADE,
                 FOREIGN KEY(identity_id) REFERENCES identities(id)
             );
 
@@ -228,12 +233,13 @@ impl Db {
                 wrapped_collection_key BLOB NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (collection_id, epoch, device_id),
+                FOREIGN KEY(collection_id) REFERENCES collections(collection_id) ON DELETE CASCADE,
                 FOREIGN KEY(identity_id) REFERENCES identities(id)
             );
 
             CREATE TABLE IF NOT EXISTS collection_attachments (
-                attachment_id TEXT PRIMARY KEY,
                 collection_id TEXT NOT NULL,
+                attachment_id TEXT NOT NULL,
                 item_id TEXT NOT NULL,
                 epoch INTEGER NOT NULL,
                 epoch_key_fingerprint BLOB NOT NULL,
@@ -247,7 +253,9 @@ impl Db {
                 uploader_identity_id TEXT NOT NULL,
                 expires_at TEXT NULL,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (collection_id, attachment_id),
+                FOREIGN KEY(collection_id) REFERENCES collections(collection_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS collection_invites (
@@ -262,6 +270,7 @@ impl Db {
                 acceptance_blob BLOB NULL,
                 expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                FOREIGN KEY(collection_id) REFERENCES collections(collection_id) ON DELETE CASCADE,
                 FOREIGN KEY(inviter_identity_id) REFERENCES identities(id),
                 FOREIGN KEY(invitee_identity_id) REFERENCES identities(id)
             );
@@ -270,14 +279,16 @@ impl Db {
                 collection_id TEXT NOT NULL,
                 epoch INTEGER NOT NULL,
                 seq INTEGER NOT NULL,
-                op_id TEXT UNIQUE NOT NULL,
+                op_id TEXT NOT NULL,
                 signer_identity_id TEXT NOT NULL,
                 signer_device_id TEXT NOT NULL,
                 epoch_key_fingerprint BLOB NOT NULL,
                 encrypted_op BLOB NOT NULL,
                 signature BLOB NOT NULL,
                 created_at TEXT NOT NULL,
-                PRIMARY KEY (collection_id, epoch, seq)
+                PRIMARY KEY (collection_id, epoch, seq),
+                UNIQUE (collection_id, op_id),
+                FOREIGN KEY(collection_id) REFERENCES collections(collection_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS collection_snapshots (
@@ -308,6 +319,12 @@ impl Db {
                 deleted_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS collection_tombstone_members (
+                collection_id TEXT NOT NULL,
+                identity_id TEXT NOT NULL,
+                PRIMARY KEY (collection_id, identity_id)
+            );
+
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id TEXT PRIMARY KEY,
                 identity_id TEXT NOT NULL,
@@ -332,6 +349,10 @@ impl Db {
         )?;
 
         conn.pragma_update(None, "user_version", RELAY_SCHEMA_VERSION as i32)?;
+
+        // Backfill device registration proof columns on pre-existing dev databases.
+        let _ = conn.execute("ALTER TABLE devices ADD COLUMN registration_proof BLOB", []);
+        let _ = conn.execute("ALTER TABLE devices ADD COLUMN registration_timestamp TEXT", []);
 
         info!("Database schema initialized successfully.");
         Ok(())
@@ -558,6 +579,8 @@ impl Db {
             name,
             protocol_version,
             node_id,
+            None,
+            None,
         )?;
         Ok(id)
     }
@@ -572,6 +595,8 @@ impl Db {
         name: Option<&str>,
         protocol_version: u32,
         node_id: Option<&str>,
+        registration_proof: Option<&[u8]>,
+        registration_timestamp: Option<&str>,
     ) -> anyhow::Result<DeviceRegistrationResult> {
         let mut conn = self.pool.get()?;
         let tx = conn.transaction()?;
@@ -597,8 +622,17 @@ impl Db {
             tx.execute(
                 "UPDATE devices SET name = COALESCE(?1, name), node_id = COALESCE(?2, node_id), \
                  kem_public_key = CASE WHEN length(?3) > 0 THEN ?3 ELSE kem_public_key END, \
-                 last_active = CURRENT_TIMESTAMP WHERE id = ?4",
-                (name, node_id, kem_public_key, device_id),
+                 registration_proof = COALESCE(?4, registration_proof), \
+                 registration_timestamp = COALESCE(?5, registration_timestamp), \
+                 last_active = CURRENT_TIMESTAMP WHERE id = ?6",
+                (
+                    name,
+                    node_id,
+                    kem_public_key,
+                    registration_proof,
+                    registration_timestamp,
+                    device_id,
+                ),
             )?;
             tx.commit()?;
             return Ok(DeviceRegistrationResult::AlreadyExistsSameIdentity);
@@ -614,8 +648,8 @@ impl Db {
         }
 
         tx.execute(
-            "INSERT INTO devices (id, identity_id, public_key, kem_public_key, name, protocol_version, node_id, status, wipe_stage) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0)",
+            "INSERT INTO devices (id, identity_id, public_key, kem_public_key, name, protocol_version, node_id, status, wipe_stage, registration_proof, registration_timestamp) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, ?8, ?9)",
             (
                 device_id,
                 identity_id,
@@ -624,6 +658,8 @@ impl Db {
                 name,
                 protocol_version,
                 node_id,
+                registration_proof,
+                registration_timestamp,
             ),
         )?;
         tx.commit()?;
@@ -783,7 +819,7 @@ impl Db {
         let updated = tx.execute(
             "UPDATE devices SET status = 'revoked', wipe_stage = 2, \
              revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP), revocation_proof = ?3 \
-             WHERE id = ?1 AND identity_id = ?2",
+             WHERE id = ?1 AND identity_id = ?2 AND status = 'active'",
             (target_device_id, identity_id, remote_wipe_payload),
         )?;
         if updated == 0 {
@@ -979,6 +1015,54 @@ impl Db {
 
     /// Resolves an identity strictly from an **active** device signing key (`devices.public_key`).
     /// Never falls back to `identities.root_public_key`.
+    pub fn get_active_device_public_key(
+        &self,
+        device_id: &str,
+        identity_id: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let conn = self.pool.get()?;
+        let pk: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT public_key FROM devices WHERE id = ?1 AND identity_id = ?2 AND status = 'active'",
+                [device_id, identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(pk)
+    }
+
+    pub fn can_read_revocation_rotations(
+        &self,
+        caller_identity_id: &str,
+        target_identity_id: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.pool.get()?;
+        let shared_collection: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM collection_members a \
+                 JOIN collection_members b ON a.collection_id = b.collection_id \
+                 WHERE a.identity_id = ?1 AND b.identity_id = ?2 \
+                   AND a.status = 'active' AND b.status = 'active' LIMIT 1",
+                [caller_identity_id, target_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if shared_collection.is_some() {
+            return Ok(true);
+        }
+        let is_friend: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM friends \
+                 WHERE ((identity_id_1 = ?1 AND identity_id_2 = ?2) \
+                     OR (identity_id_1 = ?2 AND identity_id_2 = ?1)) \
+                   AND status = 'confirmed' LIMIT 1",
+                [caller_identity_id, target_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(is_friend.is_some())
+    }
+
     pub fn get_identity_by_active_device_key(
         &self,
         public_key: &[u8],
@@ -1633,20 +1717,25 @@ impl Db {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
-        let created_at = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_utc = Utc::now();
         let resolved_expires_at = match expires_at.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ts) => {
-                let parsed = DateTime::parse_from_rfc3339(ts).map_err(|e| {
-                    Error::BadRequest(format!("Invalid RFC3339 expires_at timestamp: {e}"))
-                })?;
-                parsed
-                    .with_timezone(&Utc)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string()
+                let parsed = DateTime::parse_from_rfc3339(ts)
+                    .map_err(|e| {
+                        Error::BadRequest(format!("Invalid RFC3339 expires_at timestamp: {e}"))
+                    })?
+                    .with_timezone(&Utc);
+                if parsed <= now_utc || parsed > now_utc + chrono::Duration::days(30) {
+                    return Err(Error::BadRequest(
+                        "Invite expires_at must be in the future and at most 30 days ahead"
+                            .to_string(),
+                    ));
+                }
+                parsed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
             }
-            None => (Utc::now() + chrono::Duration::hours(24))
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string(),
+            None => (now_utc + chrono::Duration::hours(24))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -1684,6 +1773,65 @@ impl Db {
             invitee_username: invitee_uname,
             invitee_name,
         })
+    }
+
+    pub fn get_collection_invite_by_id(
+        &self,
+        invite_id: &str,
+        caller_identity_id: &str,
+    ) -> Result<Option<CollectionInviteResponse>> {
+        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let row: Option<(
+            CollectionInviteResponse,
+            String,
+            Option<String>,
+        )> = conn
+            .query_row(
+                "SELECT i.id, i.collection_id, inv.username, inv.name, i.status, i.mode, i.expires_at, i.created_at, \
+                        i.role, i.invite_ticket_blob, i.acceptance_blob, i.invitee_identity_id, ee.username, ee.name, \
+                        i.inviter_identity_id, \
+                        (SELECT role FROM collection_members m WHERE m.collection_id = i.collection_id AND m.identity_id = ?2 AND m.status = 'active') \
+                 FROM collection_invites i \
+                 JOIN identities inv ON inv.id = i.inviter_identity_id \
+                 LEFT JOIN identities ee ON ee.id = i.invitee_identity_id \
+                 WHERE i.id = ?1",
+                rusqlite::params![invite_id, caller_identity_id],
+                |row| {
+                    Ok((
+                        CollectionInviteResponse {
+                            id: row.get(0)?,
+                            collection_id: row.get(1)?,
+                            inviter_username: row.get(2)?,
+                            inviter_name: row.get(3)?,
+                            status: row.get(4)?,
+                            mode: row.get(5)?,
+                            expires_at: row.get(6)?,
+                            created_at: row.get(7)?,
+                            role: row.get(8)?,
+                            invite_ticket_blob: row.get(9)?,
+                            acceptance_blob: row.get(10)?,
+                            invitee_identity_id: row.get(11)?,
+                            invitee_username: row.get(12)?,
+                            invitee_name: row.get(13)?,
+                        },
+                        row.get::<_, String>(14)?,
+                        row.get::<_, Option<String>>(15)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((invite, inviter_id, caller_role)) = row else {
+            return Ok(None);
+        };
+        let is_authorized = inviter_id == caller_identity_id
+            || invite.invitee_identity_id.as_deref() == Some(caller_identity_id)
+            || matches!(caller_role.as_deref(), Some("owner" | "admin"));
+        if !is_authorized {
+            return Err(Error::Forbidden(
+                "Not authorized to view this collection invite".to_string(),
+            ));
+        }
+        Ok(Some(invite))
     }
 
     pub fn list_collection_invites(
@@ -1727,9 +1875,14 @@ impl Db {
                      FROM collection_invites i \
                      JOIN identities inv ON inv.id = i.inviter_identity_id \
                      LEFT JOIN identities ee ON ee.id = i.invitee_identity_id \
-                     WHERE i.invitee_identity_id = ?1 AND i.status = 'pending' AND i.expires_at > datetime('now') \
+                     WHERE i.invitee_identity_id = ?1 \
+                       AND ( \
+                         (i.status IN ('pending', 'awaiting_approval') AND datetime(i.expires_at) > datetime('now')) \
+                         OR i.status = 'accepted' \
+                       ) \
                        AND (?2 IS NULL OR i.collection_id = ?2) \
-                     ORDER BY i.created_at DESC",
+                     ORDER BY CASE WHEN i.status = 'accepted' THEN 1 ELSE 0 END, i.created_at DESC \
+                     LIMIT 200",
                 )?;
                 let rows = stmt.query_map(rusqlite::params![identity_id, collection_id], map_row)?;
                 for r in rows {
@@ -1746,8 +1899,10 @@ impl Db {
                      LEFT JOIN identities ee ON ee.id = i.invitee_identity_id \
                      WHERE m.identity_id = ?1 AND m.status = 'active' AND m.role IN ('owner','admin') \
                        AND i.status IN ('pending','awaiting_approval') \
+                       AND datetime(i.expires_at) > datetime('now') \
                        AND (?2 IS NULL OR i.collection_id = ?2) \
-                     ORDER BY i.created_at DESC",
+                     ORDER BY CASE WHEN i.status = 'accepted' THEN 1 ELSE 0 END, i.created_at DESC \
+                     LIMIT 200",
                 )?;
                 let rows = stmt.query_map(rusqlite::params![identity_id, collection_id], map_row)?;
                 for r in rows {
@@ -1772,25 +1927,48 @@ impl Db {
         invitee_identity_id: &str,
         acceptance_blob: &[u8],
     ) -> Result<String> {
+        if acceptance_blob.is_empty() {
+            return Err(Error::BadRequest(
+                "acceptance_blob must not be empty".to_string(),
+            ));
+        }
         let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let collection_id: Option<String> = tx
+        let row: Option<(String, String)> = tx
             .query_row(
-                "SELECT collection_id FROM collection_invites \
+                "SELECT collection_id, inviter_identity_id FROM collection_invites \
                  WHERE id = ?1 AND (invitee_identity_id IS NULL OR invitee_identity_id = ?2)",
                 [invite_id, invitee_identity_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((collection_id, inviter_identity_id)) = row else {
+            return Err(Error::NotFound);
+        };
+        if inviter_identity_id == invitee_identity_id {
+            return Err(Error::BadRequest(
+                "Inviter cannot accept their own collection invite".to_string(),
+            ));
+        }
+        let already_active: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM collection_members \
+                 WHERE collection_id = ?1 AND identity_id = ?2 AND status = 'active'",
+                [&collection_id, invitee_identity_id],
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(collection_id) = collection_id else {
-            return Err(Error::NotFound);
-        };
+        if already_active.is_some() {
+            return Err(Error::Conflict(
+                "Identity is already an active member of this collection".to_string(),
+            ));
+        }
 
         let updated = tx.execute(
             "UPDATE collection_invites \
              SET status = 'awaiting_approval', invitee_identity_id = ?1, acceptance_blob = ?2 \
-             WHERE id = ?3 AND status = 'pending' AND expires_at > datetime('now') \
+             WHERE id = ?3 AND status = 'pending' AND datetime(expires_at) > datetime('now') \
                AND (invitee_identity_id IS NULL OR invitee_identity_id = ?1)",
             rusqlite::params![invitee_identity_id, acceptance_blob, invite_id],
         )?;
@@ -1802,6 +1980,72 @@ impl Db {
 
         tx.commit()?;
         Ok(collection_id)
+    }
+
+    /// Returns active devices `(device_id, public_key, kem_public_key, registration_proof, registration_timestamp)`
+    /// for the invitee of an `awaiting_approval` invite. Strictly authorized for active collection Owners/Admins.
+    #[allow(clippy::type_complexity)]
+    pub fn get_invitee_active_devices_for_invite(
+        &self,
+        invite_id: &str,
+        caller_identity_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>)>> {
+        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let invite_row: Option<(String, Option<String>, String, String)> = conn
+            .query_row(
+                "SELECT collection_id, invitee_identity_id, role, status \
+                 FROM collection_invites WHERE id = ?1",
+                [invite_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((collection_id, invitee_identity_opt, role, status)) = invite_row else {
+            return Err(Error::NotFound);
+        };
+        if status != "awaiting_approval" {
+            return Err(Error::Conflict(format!(
+                "Cannot list invitee devices when invite status is '{status}'"
+            )));
+        }
+        let caller_role: Option<String> = conn
+            .query_row(
+                "SELECT role FROM collection_members \
+                 WHERE collection_id = ?1 AND identity_id = ?2 AND status = 'active'",
+                [&collection_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match caller_role.as_deref() {
+            Some("owner") => {}
+            Some("admin") if matches!(role.as_str(), "editor" | "viewer") => {}
+            _ => {
+                return Err(Error::Auth(
+                    "Not authorized to view invitee devices for this collection invite".to_string(),
+                ));
+            }
+        }
+        let invitee_identity_id = invitee_identity_opt.ok_or_else(|| {
+            Error::BadRequest("Invite has no accepting invitee_identity_id".to_string())
+        })?;
+        let mut stmt = conn.prepare(
+            "SELECT id, public_key, kem_public_key, registration_proof, registration_timestamp FROM devices \
+             WHERE identity_id = ?1 AND status = 'active' \
+             ORDER BY COALESCE(added_at, last_active) ASC",
+        )?;
+        let rows = stmt.query_map([&invitee_identity_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Atomically approves an `awaiting_approval` invite, inserts `collection_members` with the
@@ -1816,15 +2060,16 @@ impl Db {
         let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let invite_row: Option<(String, Option<String>, String, String)> = tx
+        let invite_row: Option<(String, Option<String>, String, String, String)> = tx
             .query_row(
-                "SELECT collection_id, invitee_identity_id, role, status \
+                "SELECT collection_id, invitee_identity_id, role, status, expires_at \
                  FROM collection_invites WHERE id = ?1",
                 [invite_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((collection_id, invitee_identity_opt, role, status)) = invite_row else {
+        let Some((collection_id, invitee_identity_opt, role, status, expires_at)) = invite_row
+        else {
             return Err(Error::NotFound);
         };
         if status != "awaiting_approval" {
@@ -1832,9 +2077,31 @@ impl Db {
                 "Invite cannot be approved from status '{status}'"
             )));
         }
+        let exp_dt = DateTime::parse_from_rfc3339(expires_at.trim())
+            .map(|d| d.with_timezone(&Utc))
+            .map_err(|_| Error::Conflict("Invite has invalid expiration timestamp".to_string()))?;
+        if exp_dt <= Utc::now() {
+            return Err(Error::Conflict("Invite has expired".to_string()));
+        }
         let invitee_identity_id = invitee_identity_opt.ok_or_else(|| {
             Error::BadRequest("Invite has no accepting invitee_identity_id".to_string())
         })?;
+
+        let existing_member_status: Option<(String, String)> = tx
+            .query_row(
+                "SELECT role, status FROM collection_members \
+                 WHERE collection_id = ?1 AND identity_id = ?2",
+                [&collection_id, &invitee_identity_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_role, existing_status)) = existing_member_status
+            && existing_status == "active"
+        {
+            return Err(Error::Conflict(format!(
+                "Invitee is already an active member (role={existing_role}); use role update instead"
+            )));
+        }
 
         let caller_role: Option<String> = tx
             .query_row(
@@ -1900,6 +2167,15 @@ impl Db {
             ],
         )?;
 
+        let caller_dev_pk: Vec<u8> = tx
+            .query_row(
+                "SELECT public_key FROM devices WHERE id = ?1 AND identity_id = ?2 AND status = 'active'",
+                [caller_device_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::Auth("Caller device is not active".to_string()))?;
+
         for env in envelopes {
             if env.collection_id != collection_id {
                 return Err(Error::BadRequest(
@@ -1909,6 +2185,16 @@ impl Db {
             if env.identity_id != invitee_identity_id {
                 return Err(Error::BadRequest(
                     "Envelope identity_id does not match invitee_identity_id".to_string(),
+                ));
+            }
+            if env.epoch == 0 {
+                return Err(Error::BadRequest("Envelope epoch must be >= 1".to_string()));
+            }
+            let epoch_i64 = i64::try_from(env.epoch)
+                .map_err(|_| Error::BadRequest("Envelope epoch exceeds i64::MAX".to_string()))?;
+            if env.sender_verifying_key != caller_dev_pk {
+                return Err(Error::Auth(
+                    "Envelope sender_verifying_key does not match caller device key".to_string(),
                 ));
             }
             let dev_active: Option<i64> = tx
@@ -1936,7 +2222,7 @@ impl Db {
                     created_at = excluded.created_at",
                 rusqlite::params![
                     &env.collection_id,
-                    env.epoch as i64,
+                    epoch_i64,
                     &env.epoch_key_fingerprint,
                     &env.identity_id,
                     &env.device_id,
@@ -2162,15 +2448,24 @@ impl Db {
         )?;
         tx.execute(
             "UPDATE collection_invites SET status = 'cancelled' \
-             WHERE collection_id = ?1 AND invitee_identity_id = ?2 AND status IN ('pending','awaiting_approval')",
+             WHERE collection_id = ?1 AND (invitee_identity_id = ?2 OR inviter_identity_id = ?2) \
+               AND status IN ('pending','awaiting_approval')",
             [collection_id, &target_identity_id],
         )?;
-        tx.execute(
+        let snap_updated = tx.execute(
             "UPDATE collection_snapshots \
              SET rotation_generation = rotation_generation + 1, rotation_pending = 1 \
              WHERE collection_id = ?1",
             [collection_id],
         )?;
+        if snap_updated == 0 {
+            tx.execute(
+                "UPDATE collections \
+                 SET pending_rotation_generation = pending_rotation_generation + 1, pending_rotation = 1 \
+                 WHERE collection_id = ?1",
+                [collection_id],
+            )?;
+        }
 
         tx.commit()?;
         Ok(updated > 0)
@@ -2250,15 +2545,33 @@ impl Db {
             rusqlite::params![&normalized_role, collection_id, &target_identity_id, now],
         )?;
 
-        // Demoting Editor/Admin/Owner -> Viewer triggers key rotation
+        // Demoting Editor/Admin/Owner -> Viewer triggers key rotation and cancels dangling invites
         let demoted_to_viewer = current_role != "viewer" && normalized_role == "viewer";
-        if demoted_to_viewer {
+        if matches!(current_role.as_str(), "owner" | "admin")
+            && !matches!(normalized_role.as_str(), "owner" | "admin")
+        {
             tx.execute(
+                "UPDATE collection_invites SET status = 'cancelled' \
+                 WHERE collection_id = ?1 AND inviter_identity_id = ?2 \
+                   AND status IN ('pending','awaiting_approval')",
+                [collection_id, &target_identity_id],
+            )?;
+        }
+        if demoted_to_viewer {
+            let snap_updated = tx.execute(
                 "UPDATE collection_snapshots \
                  SET rotation_generation = rotation_generation + 1, rotation_pending = 1 \
                  WHERE collection_id = ?1",
                 [collection_id],
             )?;
+            if snap_updated == 0 {
+                tx.execute(
+                    "UPDATE collections \
+                     SET pending_rotation_generation = pending_rotation_generation + 1, pending_rotation = 1 \
+                     WHERE collection_id = ?1",
+                    [collection_id],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -2342,6 +2655,35 @@ impl Db {
             ));
         };
 
+        let col_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM collections WHERE collection_id = ?1",
+                [collection_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if col_exists.is_none() {
+            return Err(Error::NotFound);
+        }
+        let tombstoned: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM collection_tombstones WHERE collection_id = ?1",
+                [collection_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if tombstoned.is_some() {
+            return Err(Error::Conflict("Collection has been deleted".to_string()));
+        }
+        let caller_dev_pk: Vec<u8> = tx
+            .query_row(
+                "SELECT public_key FROM devices WHERE id = ?1 AND identity_id = ?2 AND status = 'active'",
+                [caller_device_id, caller_identity_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::Auth("Caller device is not active".to_string()))?;
+
         let is_manager = matches!(caller_role.as_str(), "owner" | "admin");
         if !is_manager && envelopes.len() != 1 {
             return Err(Error::Auth(
@@ -2356,9 +2698,19 @@ impl Db {
                     "Envelope collection_id does not match URL path".to_string(),
                 ));
             }
-            if !is_manager && env.identity_id != caller_identity_id {
+            if env.epoch == 0 {
+                return Err(Error::BadRequest("Envelope epoch must be >= 1".to_string()));
+            }
+            let epoch_i64 = i64::try_from(env.epoch)
+                .map_err(|_| Error::BadRequest("Envelope epoch exceeds i64::MAX".to_string()))?;
+            if env.sender_verifying_key != caller_dev_pk {
                 return Err(Error::Auth(
-                    "Non-manager devices may only wrap keys for their own account".to_string(),
+                    "Envelope sender_verifying_key does not match caller device key".to_string(),
+                ));
+            }
+            if !is_manager && (env.identity_id != caller_identity_id || env.device_id != caller_device_id) {
+                return Err(Error::Auth(
+                    "Non-manager devices may only wrap keys for their own device".to_string(),
                 ));
             }
             let target_active_member: Option<i64> = tx
@@ -2399,7 +2751,7 @@ impl Db {
                     created_at = excluded.created_at",
                 rusqlite::params![
                     &env.collection_id,
-                    env.epoch as i64,
+                    epoch_i64,
                     &env.epoch_key_fingerprint,
                     &env.identity_id,
                     &env.device_id,
@@ -2457,7 +2809,7 @@ impl Db {
         match caller_role.as_deref() {
             Some("owner" | "admin" | "editor") => {}
             Some("viewer") => {
-                return Err(Error::DeviceRevoked(
+                return Err(Error::Forbidden(
                     "Viewers may not submit collection ops".to_string(),
                 ));
             }
@@ -2533,6 +2885,56 @@ impl Db {
                 return Err(Error::BadRequest("Op op_id must be non-empty".to_string()));
             }
 
+            // Idempotent replay ACK when an identical (collection_id, op_id) already exists.
+            let existing: Option<(u64, u64, String, String, Vec<u8>, Vec<u8>, Vec<u8>, String)> = tx
+                .query_row(
+                    "SELECT epoch, seq, signer_identity_id, signer_device_id, epoch_key_fingerprint, encrypted_op, signature, created_at \
+                     FROM collection_ops WHERE collection_id = ?1 AND op_id = ?2",
+                    rusqlite::params![collection_id, &op.op_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?.max(0) as u64,
+                            r.get::<_, i64>(1)?.max(0) as u64,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((ex_epoch, ex_seq, ex_iid, ex_did, ex_fp, ex_ct, ex_sig, ex_created)) =
+                existing
+            {
+                if ex_epoch == current_epoch
+                    && ex_iid == caller_identity_id
+                    && ex_did == caller_device_id
+                    && crypto::constant_time_eq(&ex_fp, &op.epoch_key_fingerprint)
+                    && ex_ct == op.encrypted_op
+                    && ex_sig == op.signature
+                {
+                    stored.push(CollectionOpRecord {
+                        collection_id: collection_id.to_string(),
+                        epoch: ex_epoch,
+                        seq: ex_seq,
+                        op_id: op.op_id.clone(),
+                        signer_identity_id: ex_iid,
+                        signer_device_id: ex_did,
+                        epoch_key_fingerprint: ex_fp,
+                        encrypted_op: ex_ct,
+                        signature: ex_sig,
+                        created_at: ex_created,
+                    });
+                    continue;
+                }
+                return Err(Error::Conflict(format!(
+                    "Duplicate op_id '{}' with mismatched payload",
+                    op.op_id
+                )));
+            }
+
             next_seq = next_seq.saturating_add(1);
             let created_at = if op.created_at.trim().is_empty() {
                 now.clone()
@@ -2590,7 +2992,8 @@ impl Db {
         caller_identity_id: &str,
         epoch: u64,
         after_seq: u64,
-    ) -> Result<(Vec<CollectionOpRecord>, u64, u64)> {
+        limit: u32,
+    ) -> Result<(Vec<CollectionOpRecord>, u64, u64, bool)> {
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let is_member: Option<i64> = conn
             .query_row(
@@ -2620,15 +3023,18 @@ impl Db {
             .optional()?;
         let (current_epoch, through_seq) = snap_info.unwrap_or((0, 0));
 
+        let capped_limit = limit.clamp(1, 500) as usize;
+        let fetch_limit = (capped_limit + 1) as i64;
         let mut stmt = conn.prepare(
             "SELECT collection_id, epoch, seq, op_id, signer_identity_id, signer_device_id, \
                     epoch_key_fingerprint, encrypted_op, signature, created_at \
              FROM collection_ops \
              WHERE collection_id = ?1 AND epoch = ?2 AND seq > ?3 \
-             ORDER BY seq ASC",
+             ORDER BY seq ASC \
+             LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            rusqlite::params![collection_id, epoch as i64, after_seq as i64],
+            rusqlite::params![collection_id, epoch as i64, after_seq as i64, fetch_limit],
             |r| {
                 Ok(CollectionOpRecord {
                     collection_id: r.get(0)?,
@@ -2648,6 +3054,10 @@ impl Db {
         for row in rows {
             ops.push(row?);
         }
+        let has_more = ops.len() > capped_limit;
+        if has_more {
+            ops.truncate(capped_limit);
+        }
 
         let max_seq: u64 = conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM collection_ops WHERE collection_id = ?1 AND epoch = ?2",
@@ -2656,7 +3066,7 @@ impl Db {
         )?;
         let latest_seq = max_seq.max(through_seq);
 
-        Ok((ops, current_epoch, latest_seq))
+        Ok((ops, current_epoch, latest_seq, has_more))
     }
 
     pub fn upsert_collection_snapshot(
@@ -2709,9 +3119,9 @@ impl Db {
             ));
         }
 
-        let existing: Option<(u64, u64, u64, bool)> = tx
+        let existing: Option<(u64, u64, u64, bool, Vec<u8>)> = tx
             .query_row(
-                "SELECT epoch, through_seq, rotation_generation, rotation_pending \
+                "SELECT epoch, through_seq, rotation_generation, rotation_pending, epoch_key_fingerprint \
                  FROM collection_snapshots WHERE collection_id = ?1",
                 [&record.collection_id],
                 |r| {
@@ -2720,6 +3130,7 @@ impl Db {
                         r.get::<_, i64>(1)?.max(0) as u64,
                         r.get::<_, i64>(2)?.max(0) as u64,
                         r.get::<_, i32>(3)? != 0,
+                        r.get::<_, Vec<u8>>(4)?,
                     ))
                 },
             )
@@ -2727,11 +3138,15 @@ impl Db {
 
         let resolved_rotation_pending;
         let resolved_rotation_generation;
-        if let Some((prev_epoch, prev_through_seq, prev_rot_gen, prev_rot_pending)) = existing {
+        if let Some((prev_epoch, prev_through_seq, prev_rot_gen, prev_rot_pending, prev_fp)) =
+            existing
+        {
+            let prev_epoch_i64 = i64::try_from(prev_epoch)
+                .map_err(|_| Error::BadRequest("epoch exceeds i64::MAX".to_string()))?;
             let prev_max_seq: u64 = tx.query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM collection_ops \
                  WHERE collection_id = ?1 AND epoch = ?2",
-                rusqlite::params![&record.collection_id, prev_epoch as i64],
+                rusqlite::params![&record.collection_id, prev_epoch_i64],
                 |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
             )?;
             let authoritative_through_seq = prev_max_seq.max(prev_through_seq);
@@ -2749,7 +3164,23 @@ impl Db {
             }
 
             if record.epoch == prev_epoch {
-                // Same-epoch compaction CAS
+                // Same-epoch compaction CAS: forbid fingerprint swaps and jumping past max seq
+                if record.epoch_key_fingerprint != prev_fp {
+                    return Err(Error::Conflict(
+                        "Cannot change epoch_key_fingerprint without bumping epoch".to_string(),
+                    ));
+                }
+                if record.through_seq > authoritative_through_seq {
+                    return Err(Error::CasConflict {
+                        message: format!(
+                            "Compaction through_seq {} exceeds authoritative max seq {}",
+                            record.through_seq, authoritative_through_seq
+                        ),
+                        current_epoch: prev_epoch,
+                        current_through_seq: authoritative_through_seq,
+                        rotation_generation: prev_rot_gen,
+                    });
+                }
                 if record.through_seq <= prev_through_seq {
                     return Err(Error::CasConflict {
                         message: format!(
@@ -2801,14 +3232,30 @@ impl Db {
                 };
             }
         } else {
-            if record.epoch != 1 || record.parent_epoch != 0 || record.parent_through_seq != 0 {
+            if record.epoch != 1
+                || record.parent_epoch != 0
+                || record.parent_through_seq != 0
+                || record.through_seq != 0
+            {
                 return Err(Error::BadRequest(format!(
-                    "Initial collection snapshot must start at epoch 1 with parent_epoch=0, parent_through_seq=0 (got epoch={}, parent_epoch={}, parent_through_seq={})",
-                    record.epoch, record.parent_epoch, record.parent_through_seq
+                    "Initial collection snapshot must start at epoch 1 with parent_epoch=0, parent_through_seq=0, through_seq=0 (got epoch={}, parent_epoch={}, parent_through_seq={}, through_seq={})",
+                    record.epoch, record.parent_epoch, record.parent_through_seq, record.through_seq
                 )));
             }
-            resolved_rotation_generation = record.rotation_generation;
-            resolved_rotation_pending = record.rotation_pending;
+            let (pending_rot_gen, pending_rot): (u64, bool) = tx.query_row(
+                "SELECT pending_rotation_generation, pending_rotation FROM collections WHERE collection_id = ?1",
+                [&record.collection_id],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i32>(1)? != 0)),
+            )?;
+            resolved_rotation_generation = record.rotation_generation.max(pending_rot_gen);
+            resolved_rotation_pending = record.rotation_pending || pending_rot;
+            if pending_rot || pending_rot_gen > 0 {
+                tx.execute(
+                    "UPDATE collections SET pending_rotation_generation = 0, pending_rotation = 0 \
+                     WHERE collection_id = ?1",
+                    [&record.collection_id],
+                )?;
+            }
         }
 
         tx.execute(
@@ -2908,6 +3355,36 @@ impl Db {
         .map_err(Into::into)
     }
 
+    /// Returns a collection tombstone ONLY if `caller_identity_id` was an active member when deleted
+    /// (prevents arbitrary UUID probing and metadata disclosure to non-members).
+    pub fn get_collection_tombstone(
+        &self,
+        collection_id: &str,
+        caller_identity_id: &str,
+    ) -> Result<Option<CollectionTombstoneRecord>> {
+        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        conn.query_row(
+            "SELECT t.collection_id, t.deleted_by_identity_id, t.deleted_by_device_id, \
+                    t.tombstone_blob, t.signature, t.deleted_at \
+             FROM collection_tombstones t \
+             JOIN collection_tombstone_members m ON m.collection_id = t.collection_id \
+             WHERE t.collection_id = ?1 AND m.identity_id = ?2",
+            [collection_id, caller_identity_id],
+            |r| {
+                Ok(CollectionTombstoneRecord {
+                    collection_id: r.get(0)?,
+                    deleted_by_identity_id: r.get(1)?,
+                    deleted_by_device_id: r.get(2)?,
+                    tombstone_blob: r.get(3)?,
+                    signature: r.get(4)?,
+                    deleted_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Publishes an Owner-signed tombstone and deletes all collection metadata rows from `relay.db`.
     /// Returns active member device IDs so caller can broadcast `CollectionChangedPush(TOMBSTONE)`
     /// and delete matching chunks from `relay_attachments.db`.
@@ -2947,6 +3424,12 @@ impl Db {
             out
         };
 
+        tx.execute(
+            "INSERT OR IGNORE INTO collection_tombstone_members (collection_id, identity_id) \
+             SELECT collection_id, identity_id FROM collection_members \
+             WHERE collection_id = ?1 AND status = 'active'",
+            [&record.collection_id],
+        )?;
         tx.execute(
             "INSERT INTO collection_tombstones \
              (collection_id, deleted_by_identity_id, deleted_by_device_id, tombstone_blob, signature, deleted_at) \
@@ -3011,6 +3494,27 @@ impl Db {
         let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let col_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM collections WHERE collection_id = ?1",
+                [collection_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if col_exists.is_none() {
+            return Err(Error::NotFound);
+        }
+        let is_tombstoned: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM collection_tombstones WHERE collection_id = ?1",
+                [collection_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_tombstoned.is_some() {
+            return Err(Error::Conflict("Collection has been deleted".to_string()));
+        }
+
         let caller_role: Option<String> = tx
             .query_row(
                 "SELECT role FROM collection_members \
@@ -3022,7 +3526,7 @@ impl Db {
         match caller_role.as_deref() {
             Some("owner" | "admin" | "editor") => {}
             Some("viewer") => {
-                return Err(Error::DeviceRevoked(
+                return Err(Error::Forbidden(
                     "Viewers may not upload attachments".to_string(),
                 ));
             }
@@ -3090,8 +3594,9 @@ impl Db {
             )));
         }
 
-        let now = Utc::now().to_rfc3339();
-        let expires_at = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expires_at =
+            (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         tx.execute(
             "INSERT INTO collection_attachments \
              (attachment_id, collection_id, item_id, epoch, epoch_key_fingerprint, wrapped_attachment_key, \
@@ -3199,7 +3704,7 @@ impl Db {
         match role.as_deref() {
             Some("owner" | "admin") => Ok(rec),
             Some("editor") if rec.uploader_identity_id == caller_identity_id => Ok(rec),
-            Some("viewer") => Err(Error::DeviceRevoked(
+            Some("viewer") => Err(Error::Forbidden(
                 "Viewers may not modify attachments".to_string(),
             )),
             _ => Err(Error::Auth(
@@ -3210,16 +3715,27 @@ impl Db {
 
     pub fn set_attachment_committed_chunks(
         &self,
+        collection_id: &str,
         attachment_id: &str,
         committed_chunks: u32,
     ) -> Result<()> {
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE collection_attachments SET committed_chunks = ?1, updated_at = ?2 \
-             WHERE attachment_id = ?3",
-            rusqlite::params![i64::from(committed_chunks), now, attachment_id],
+             WHERE collection_id = ?3 AND attachment_id = ?4 AND status = 'uploading'",
+            rusqlite::params![
+                i64::from(committed_chunks),
+                now,
+                collection_id,
+                attachment_id
+            ],
         )?;
+        if updated == 0 {
+            return Err(Error::Conflict(
+                "Attachment is no longer accepting chunks".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -3261,21 +3777,23 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes expired `uploading` attachments from `relay.db` and returns all active attachment IDs
+    /// Deletes expired `uploading` attachments from `relay.db` and returns all active `(collection_id, attachment_id)` pairs
     /// so `attachments_db` maintenance can sweep both expired and orphaned chunk rows.
-    pub fn sweep_expired_uploading_and_list_live_attachments(&self) -> Result<HashSet<String>> {
+    pub fn sweep_expired_uploading_and_list_live_attachments(
+        &self,
+    ) -> Result<HashSet<(String, String)>> {
         let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = Utc::now().to_rfc3339();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         tx.execute(
             "DELETE FROM collection_attachments \
-             WHERE status = 'uploading' AND expires_at IS NOT NULL AND expires_at <= ?1",
+             WHERE status = 'uploading' AND expires_at IS NOT NULL AND datetime(expires_at) <= datetime(?1)",
             [&now],
         )?;
         let mut stmt = tx.prepare(
-            "SELECT attachment_id FROM collection_attachments WHERE status IN ('uploading','complete')",
+            "SELECT collection_id, attachment_id FROM collection_attachments WHERE status IN ('uploading','complete')",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut live = HashSet::new();
         for row in rows {
             live.insert(row?);

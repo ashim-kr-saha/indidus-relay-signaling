@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tracing::info;
@@ -66,12 +66,12 @@ impl AttachmentsDb {
             PRAGMA temp_store = MEMORY;
 
             CREATE TABLE IF NOT EXISTS attachment_chunks (
-                attachment_id TEXT NOT NULL,
                 collection_id TEXT NOT NULL,
+                attachment_id TEXT NOT NULL,
                 chunk_index INTEGER NOT NULL,
                 ciphertext BLOB NOT NULL,
                 sha256 BLOB NOT NULL,
-                PRIMARY KEY (attachment_id, chunk_index)
+                PRIMARY KEY (collection_id, attachment_id, chunk_index)
             );
 
             CREATE INDEX IF NOT EXISTS idx_attachment_chunks_collection
@@ -81,8 +81,8 @@ impl AttachmentsDb {
         Ok(())
     }
 
-    /// Stores an immutable ciphertext chunk after verifying `sha256(ciphertext) == expected_sha256`.
-    /// Idempotent when re-uploading the same `(attachment_id, chunk_index)` with matching `sha256`.
+    /// Stores an immutable ciphertext chunk scoped by `(collection_id, attachment_id, chunk_index)`.
+    /// Returns `Ok(true)` when newly inserted, or `Ok(false)` on idempotent replay.
     /// Returns `Error::Conflict` on hash mismatch against an existing stored chunk.
     pub fn put_chunk(
         &self,
@@ -91,7 +91,7 @@ impl AttachmentsDb {
         chunk_index: u32,
         ciphertext: &[u8],
         expected_sha256: &[u8],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if expected_sha256.len() != 32 {
             return Err(Error::BadRequest(
                 "Chunk sha256 must be exactly 32 bytes".to_string(),
@@ -104,36 +104,38 @@ impl AttachmentsDb {
             ));
         }
 
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
-        let existing: Option<Vec<u8>> = conn
+        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<Vec<u8>> = tx
             .query_row(
-                "SELECT sha256 FROM attachment_chunks WHERE attachment_id = ?1 AND chunk_index = ?2",
-                rusqlite::params![attachment_id, i64::from(chunk_index)],
+                "SELECT sha256 FROM attachment_chunks WHERE collection_id = ?1 AND attachment_id = ?2 AND chunk_index = ?3",
+                rusqlite::params![collection_id, attachment_id, i64::from(chunk_index)],
                 |r| r.get(0),
             )
             .optional()?;
 
         if let Some(existing_hash) = existing {
             if crypto::constant_time_eq(&existing_hash, computed.as_slice()) {
-                return Ok(());
+                return Ok(false);
             }
             return Err(Error::Conflict(
                 "Chunk already committed with a different sha256 hash".to_string(),
             ));
         }
 
-        conn.execute(
-            "INSERT INTO attachment_chunks (attachment_id, collection_id, chunk_index, ciphertext, sha256) \
+        tx.execute(
+            "INSERT INTO attachment_chunks (collection_id, attachment_id, chunk_index, ciphertext, sha256) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
-                attachment_id,
                 collection_id,
+                attachment_id,
                 i64::from(chunk_index),
                 ciphertext,
                 computed.as_slice(),
             ],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_chunk(
@@ -153,12 +155,16 @@ impl AttachmentsDb {
         .map_err(Into::into)
     }
 
-    pub fn committed_chunk_indices(&self, attachment_id: &str) -> Result<Vec<u32>> {
+    pub fn committed_chunk_indices(
+        &self,
+        collection_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u32>> {
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT chunk_index FROM attachment_chunks WHERE attachment_id = ?1 ORDER BY chunk_index ASC",
+            "SELECT chunk_index FROM attachment_chunks WHERE collection_id = ?1 AND attachment_id = ?2 ORDER BY chunk_index ASC",
         )?;
-        let rows = stmt.query_map([attachment_id], |r| {
+        let rows = stmt.query_map([collection_id, attachment_id], |r| {
             let idx: i64 = r.get(0)?;
             Ok(u32::try_from(idx).unwrap_or(0))
         })?;
@@ -169,21 +175,39 @@ impl AttachmentsDb {
         Ok(out)
     }
 
-    pub fn count_committed_chunks(&self, attachment_id: &str) -> Result<u32> {
+    pub fn count_committed_chunks(&self, collection_id: &str, attachment_id: &str) -> Result<u32> {
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM attachment_chunks WHERE attachment_id = ?1",
-            [attachment_id],
+            "SELECT COUNT(*) FROM attachment_chunks WHERE collection_id = ?1 AND attachment_id = ?2",
+            [collection_id, attachment_id],
             |r| r.get(0),
         )?;
         Ok(u32::try_from(count).unwrap_or(0))
     }
 
-    pub fn delete_attachment_chunks(&self, attachment_id: &str) -> Result<usize> {
+    pub fn delete_single_chunk(
+        &self,
+        collection_id: &str,
+        attachment_id: &str,
+        chunk_index: u32,
+    ) -> Result<usize> {
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
         let deleted = conn.execute(
-            "DELETE FROM attachment_chunks WHERE attachment_id = ?1",
-            [attachment_id],
+            "DELETE FROM attachment_chunks WHERE collection_id = ?1 AND attachment_id = ?2 AND chunk_index = ?3",
+            rusqlite::params![collection_id, attachment_id, i64::from(chunk_index)],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn delete_attachment_chunks(
+        &self,
+        collection_id: &str,
+        attachment_id: &str,
+    ) -> Result<usize> {
+        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let deleted = conn.execute(
+            "DELETE FROM attachment_chunks WHERE collection_id = ?1 AND attachment_id = ?2",
+            [collection_id, attachment_id],
         )?;
         Ok(deleted)
     }
@@ -197,10 +221,10 @@ impl AttachmentsDb {
         Ok(deleted)
     }
 
-    pub fn distinct_attachment_ids(&self) -> Result<Vec<String>> {
+    pub fn distinct_attachment_keys(&self) -> Result<Vec<(String, String)>> {
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
-        let mut stmt = conn.prepare("SELECT DISTINCT attachment_id FROM attachment_chunks")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
+        let mut stmt = conn.prepare("SELECT DISTINCT collection_id, attachment_id FROM attachment_chunks")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut ids = Vec::new();
         for row in rows {
             ids.push(row?);
@@ -225,11 +249,11 @@ impl AttachmentsDb {
     /// orphaned attachment IDs absent from `relay.db`.
     pub fn run_maintenance(
         &self,
-        orphan_attachment_ids: &[String],
+        orphan_keys: &[(String, String)],
     ) -> Result<AttachmentMaintenanceStats> {
         let mut orphan_chunks_deleted = 0usize;
-        for att_id in orphan_attachment_ids {
-            orphan_chunks_deleted += self.delete_attachment_chunks(att_id)?;
+        for (cid, att_id) in orphan_keys {
+            orphan_chunks_deleted += self.delete_attachment_chunks(cid, att_id)?;
         }
 
         let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;

@@ -105,7 +105,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             };
             for sibling_id in siblings {
                 if sibling_id != device_id
-                    && let Some(sibling_tx) = state.peers.get(&sibling_id)
+                    && let Some(sibling_tx) = state.peers.get(&sibling_id).map(|e| e.value().clone())
                 {
                     let _ = sibling_tx
                         .send(OutboundFrame::fire_and_forget(push.clone()))
@@ -465,7 +465,7 @@ pub async fn broadcast_collection_change_to_devices(
         })),
     };
     for device_id in device_ids {
-        if let Some(tx) = state.peers.get(device_id) {
+        if let Some(tx) = state.peers.get(device_id).map(|e| e.value().clone()) {
             let _ = tx.send(OutboundFrame::fire_and_forget(push.clone())).await;
         }
     }

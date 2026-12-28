@@ -19,6 +19,9 @@ pub enum Error {
     #[error("Device revoked: {0}")]
     DeviceRevoked(String),
 
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
     #[error("Conflict: {0}")]
     Conflict(String),
 
@@ -78,6 +81,15 @@ impl IntoResponse for Error {
                 StatusCode::FORBIDDEN,
                 ErrorResponse {
                     message: e,
+                    code: Some("DEVICE_REVOKED".to_string()),
+                    ..Default::default()
+                },
+            ),
+            Error::Forbidden(e) => (
+                StatusCode::FORBIDDEN,
+                ErrorResponse {
+                    message: e,
+                    code: Some("FORBIDDEN".to_string()),
                     ..Default::default()
                 },
             ),

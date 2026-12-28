@@ -5,16 +5,16 @@ use chrono::DateTime;
 use common::{
     TestServer, generate_signature, make_register_req, signed_register_request, solve_pow,
 };
-use crypto::HybridSigningKey;
+use crypto::{HybridKemKeypair, HybridSigningKey};
 use indidus_relay_proto::signaling::{
     AcceptCollectionInviteRequest, ApproveCollectionInviteRequest, AttachmentChunkResponse,
     AttachmentChunkUploadRequest, AttachmentInitRequest, AttachmentInitResponse,
     AttachmentStatusResponse, CollectionEpochSnapshot, CollectionInviteRequest,
     CollectionInvitesList, CollectionKeyEnvelope, CollectionKeyEnvelopesList,
     CollectionMembersList, CollectionOp, CollectionOpsBatch, CollectionOpsResponse,
-    CollectionTombstone, CreateCollectionRequest, ErrorResponse, RegisterIdentityResponse,
-    RelayCapabilitiesResponse, RevocationRotationsList, RotateRevocationKeyRequest,
-    UpdateCollectionMemberRoleRequest,
+    CollectionTombstone, CreateCollectionRequest, ErrorResponse, RegisterDeviceRequest,
+    RegisterIdentityResponse, RelayCapabilitiesResponse, RevocationRotationsList,
+    RotateRevocationKeyRequest, UpdateCollectionMemberRoleRequest,
 };
 use indidus_relay_signaling::attachments_db::AttachmentsDb;
 use indidus_relay_signaling::db::Db;
@@ -748,8 +748,10 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
 
     // 8. Resumable attachments (init, chunk upload, idempotent retry, hash mismatch 409, status, complete, get, delete)
     let att_id = Uuid::new_v4().to_string();
-    let chunk0 = vec![0xABu8; 512 * 1024];
-    let chunk1 = vec![0xCDu8; 100];
+    let plain0_len = 512 * 1024;
+    let plain1_len = 100;
+    let chunk0 = vec![0xABu8; plain0_len + 16]; // plaintext + 16-byte AES-GCM tag
+    let chunk1 = vec![0xCDu8; plain1_len + 16];
     let h0 = Sha256::digest(&chunk0).to_vec();
     let h1 = Sha256::digest(&chunk1).to_vec();
 
@@ -761,7 +763,7 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
         epoch_key_fingerprint: fp_e2.clone(),
         wrapped_attachment_key: b"wrapped-att-key".to_vec(),
         encrypted_metadata: b"enc-meta".to_vec(),
-        total_bytes: (chunk0.len() + chunk1.len()) as u64,
+        total_bytes: (plain0_len + plain1_len) as u64,
         total_chunks: 2,
     };
     let resp = signed_send(
@@ -1116,4 +1118,493 @@ async fn test_collection_snapshot_route_is_rate_limited() {
         saw_429,
         "Expected /collections/{{id}}/snapshot to enforce GovernorLayer rate limiting (429)"
     );
+}
+
+#[tokio::test]
+async fn test_idempotent_ops_pagination_invite_get_and_tombstone_get() {
+    let server = TestServer::spawn_without_rate_limit().await;
+    let client = Client::new();
+    let diff = server.config.auth.registration_difficulty;
+
+    let (alice_id, alice_dev, _alice_pk, alice_key) =
+        register_user(&client, &server.url("/register"), "alice_e2e_v2", diff).await;
+    let col_uuid = Uuid::new_v4();
+    let col_id = col_uuid.to_string();
+    let fp = vec![0x7Au8; 32];
+
+    // 1. Register collection
+    let create_req = build_create_req(&col_id, &alice_id, &alice_dev, &alice_key);
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url("/collections"),
+        "/collections",
+        &alice_dev,
+        &alice_key,
+        now_secs(),
+        create_req.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 2. Snapshot with empty signer_device_id MUST persist auth.device_id
+    let mut snap_req = build_snapshot(
+        &col_id,
+        1,
+        0,
+        0,
+        0,
+        &fp,
+        0,
+        true,
+        false,
+        &alice_id,
+        &alice_dev,
+        &alice_key,
+        b"snap-e2e-v2",
+        "2026-12-27T12:00:00Z",
+    );
+    snap_req.signer_device_id = String::new(); // deliberately empty
+    let snap_path = format!("/collections/{col_id}/snapshot");
+    let resp = signed_send(
+        &client,
+        reqwest::Method::PUT,
+        &server.url(&snap_path),
+        &snap_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 1,
+        snap_req.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let got_snap_resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&snap_path),
+        &snap_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 2,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(got_snap_resp.status(), StatusCode::OK);
+    let got_snap = CollectionEpochSnapshot::decode(got_snap_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(got_snap.signer_device_id, alice_dev);
+
+    // 3. Create invite and verify GET /collections/invites/{id}
+    let inv_req = CollectionInviteRequest {
+        collection_id: col_id.clone(),
+        invitee_username: String::new(),
+        role: "editor".to_string(),
+        invite_ticket_blob: b"{\"test\":true}".to_vec(),
+        mode: "qr_single_use".to_string(),
+        expires_at: None,
+    };
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url("/collections/invites"),
+        "/collections/invites",
+        &alice_dev,
+        &alice_key,
+        now_secs() + 3,
+        inv_req.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let inv_id = resp.text().await.unwrap();
+    let inv_get_path = format!("/collections/invites/{inv_id}");
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&inv_get_path),
+        &inv_get_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 4,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 4. Submit 2 ops, replay op 1 idempotently (same seq!), reject mismatched payload (409)
+    let op1 = build_op(
+        &col_id,
+        1,
+        "op-idem-1",
+        &alice_id,
+        &alice_dev,
+        &fp,
+        b"ct-1",
+        &alice_key,
+    );
+    let op2 = build_op(
+        &col_id,
+        1,
+        "op-idem-2",
+        &alice_id,
+        &alice_dev,
+        &fp,
+        b"ct-2",
+        &alice_key,
+    );
+    let ops_path = format!("/collections/{col_id}/ops");
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url(&ops_path),
+        &ops_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 5,
+        CollectionOpsBatch {
+            ops: vec![op1.clone(), op2],
+        }
+        .encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let first_ack = CollectionOpsResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(first_ack.ops.len(), 2);
+    let op1_seq = first_ack.ops[0].seq;
+
+    // Replay identical op1 -> 201 CREATED with exact same seq (idempotent ACK)
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url(&ops_path),
+        &ops_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 6,
+        CollectionOpsBatch { ops: vec![op1] }.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let replay_ack = CollectionOpsResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(replay_ack.ops[0].seq, op1_seq);
+
+    // Mismatched payload with same op_id -> 409 Conflict
+    let bad_op1 = build_op(
+        &col_id,
+        1,
+        "op-idem-1",
+        &alice_id,
+        &alice_dev,
+        &fp,
+        b"ct-tampered",
+        &alice_key,
+    );
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url(&ops_path),
+        &ops_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 7,
+        CollectionOpsBatch { ops: vec![bad_op1] }.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // 5. Paginated GET /ops?epoch=1&after_seq=0&limit=1
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&format!("{ops_path}?epoch=1&after_seq=0&limit=1")),
+        &ops_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 8,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page1 = CollectionOpsResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(page1.ops.len(), 1);
+    assert!(page1.has_more);
+
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&format!(
+            "{ops_path}?epoch=1&after_seq={}&limit=1",
+            page1.ops[0].seq
+        )),
+        &ops_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 9,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page2 = CollectionOpsResponse::decode(resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(page2.ops.len(), 1);
+    assert!(!page2.has_more);
+
+    // 6. Publish tombstone and verify GET /collections/{id}/tombstone
+    let tb_ts = "2026-12-27T12:00:05Z".to_string();
+    let mut tb_tr = Vec::new();
+    tb_tr.extend_from_slice(b"indidus-col-tombstone-v1:");
+    tb_tr.extend_from_slice(col_uuid.as_bytes());
+    push_lp(&mut tb_tr, alice_id.as_bytes());
+    push_lp(&mut tb_tr, alice_dev.as_bytes());
+    push_lp(&mut tb_tr, b"delete");
+    push_lp(&mut tb_tr, tb_ts.as_bytes());
+    let tb_path = format!("/collections/{col_id}/tombstone");
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url(&tb_path),
+        &tb_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 10,
+        CollectionTombstone {
+            collection_id: col_id.clone(),
+            deleted_by_identity_id: alice_id,
+            deleted_by_device_id: alice_dev.clone(),
+            tombstone_blob: b"delete".to_vec(),
+            signature: alice_key.sign(&tb_tr).as_bytes().to_vec(),
+            deleted_at: tb_ts,
+        }
+        .encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&tb_path),
+        &tb_path,
+        &alice_dev,
+        &alice_key,
+        now_secs() + 11,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_invitee_devices_returns_registration_proof_and_enforces_auth() {
+    let server = TestServer::spawn_without_rate_limit().await;
+    let client = Client::new();
+    let diff = server.config.auth.registration_difficulty;
+
+    let (owner_id, owner_dev, _owner_pk, owner_key) =
+        register_user(&client, &server.url("/register"), "invowner", diff).await;
+    let (invitee_id, invitee_dev1, _inv_pk, invitee_key1) =
+        register_user(&client, &server.url("/register"), "invuser", diff).await;
+    let (_outsider_id, outsider_dev, _out_pk, outsider_key) =
+        register_user(&client, &server.url("/register"), "invoutsider", diff).await;
+
+    // Register a second active device for invitee signed by invitee's revocation key (same key in test helper)
+    let dev2_sk = HybridSigningKey::generate();
+    let dev2_kem = HybridKemKeypair::generate();
+    let dev2_pk_hex = hex::encode(dev2_sk.verifying_key().as_bytes());
+    let dev2_kem_hex = hex::encode(dev2_kem.public_key().as_bytes());
+    let ts = now_secs().to_string();
+    let proof_msg = format!(
+        "REGISTER_DEVICE|{invitee_id}|dev-invuser-2|{dev2_pk_hex}|{dev2_kem_hex}|{ts}"
+    );
+    let reg_proof_hex = hex::encode(invitee_key1.sign(proof_msg.as_bytes()).as_bytes());
+    let reg_dev2 = RegisterDeviceRequest {
+        identity_id: invitee_id.clone(),
+        public_key: dev2_pk_hex.clone(),
+        name: Some("Laptop".to_string()),
+        protocol_version: 2,
+        node_id: None,
+        device_id: "dev-invuser-2".to_string(),
+        timestamp: ts.clone(),
+        registration_proof: reg_proof_hex.clone(),
+        kem_public_key: dev2_kem_hex.clone(),
+    };
+    let resp = client
+        .post(server.url("/devices"))
+        .header("Content-Type", "application/x-protobuf")
+        .body(reg_dev2.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // Owner creates collection and invite
+    let col_id = Uuid::new_v4().to_string();
+    let create_req = build_create_req(&col_id, &owner_id, &owner_dev, &owner_key);
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url("/collections"),
+        "/collections",
+        &owner_dev,
+        &owner_key,
+        now_secs(),
+        create_req.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let invite_req = CollectionInviteRequest {
+        collection_id: col_id.clone(),
+        invitee_username: "invuser".to_string(),
+        role: "editor".to_string(),
+        invite_ticket_blob: b"ticket-blob".to_vec(),
+        mode: "direct_trusted".to_string(),
+        expires_at: None,
+    };
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url("/collections/invites"),
+        "/collections/invites",
+        &owner_dev,
+        &owner_key,
+        now_secs() + 1,
+        invite_req.encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let invite_id = resp.text().await.unwrap();
+
+    // Pending invite -> 409 Conflict
+    let dev_path = format!("/collections/invites/{invite_id}/invitee-devices");
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&dev_path),
+        &dev_path,
+        &owner_dev,
+        &owner_key,
+        now_secs() + 2,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // Invitee accepts invite -> awaiting_approval
+    let accept_path = format!("/collections/invites/{invite_id}/accept");
+    let resp = signed_send(
+        &client,
+        reqwest::Method::POST,
+        &server.url(&accept_path),
+        &accept_path,
+        &invitee_dev1,
+        &invitee_key1,
+        now_secs() + 3,
+        AcceptCollectionInviteRequest {
+            acceptance_blob: b"acceptance-proof".to_vec(),
+        }
+        .encode_to_vec(),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Outsider denied
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&dev_path),
+        &dev_path,
+        &outsider_dev,
+        &outsider_key,
+        now_secs() + 4,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert!(
+        resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN,
+        "expected 401/403 for outsider, got {}",
+        resp.status()
+    );
+
+    // Invitee (non-manager) denied
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&dev_path),
+        &dev_path,
+        &invitee_dev1,
+        &invitee_key1,
+        now_secs() + 5,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert!(
+        resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN,
+        "expected 401/403 for non-manager invitee, got {}",
+        resp.status()
+    );
+
+    // Owner gets both devices, with dev-invuser-2 carrying registration_proof + timestamp
+    let resp = signed_send(
+        &client,
+        reqwest::Method::GET,
+        &server.url(&dev_path),
+        &dev_path,
+        &owner_dev,
+        &owner_key,
+        now_secs() + 6,
+        vec![],
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let devices = body["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    let dev2 = devices
+        .iter()
+        .find(|d| d["device_id"].as_str() == Some("dev-invuser-2"))
+        .expect("dev-invuser-2 must be returned");
+    assert_eq!(dev2["verifying_key"].as_str(), Some(dev2_pk_hex.as_str()));
+    assert_eq!(dev2["kem_public_key"].as_str(), Some(dev2_kem_hex.as_str()));
+    assert_eq!(
+        dev2["registration_proof"].as_str(),
+        Some(reg_proof_hex.as_str())
+    );
+    assert_eq!(dev2["registration_timestamp"].as_str(), Some(ts.as_str()));
 }

@@ -354,6 +354,34 @@ pub async fn list_collection_invites(
     }))
 }
 
+pub async fn get_collection_invite(
+    State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(invite_id): Path<String>,
+) -> Result<impl IntoResponse> {
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+
+    let iid = auth.identity_id;
+    let invite = state
+        .db_call_result(move |db| db.get_collection_invite_by_id(&invite_id, &iid))
+        .await?
+        .ok_or(Error::NotFound)?;
+
+    Ok(Protobuf(invite_to_proto(invite)))
+}
+
 pub async fn accept_collection_invite(
     State(state): State<Arc<AppState>>,
     Extension(client_cert): Extension<TlsVerifiedClientCert>,
@@ -398,6 +426,61 @@ pub async fn accept_collection_invite(
     .await;
 
     Ok(StatusCode::OK)
+}
+
+#[derive(serde::Serialize)]
+struct InviteeDeviceEntry {
+    device_id: String,
+    verifying_key: String,
+    kem_public_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_timestamp: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct InviteeDevicesResponse {
+    devices: Vec<InviteeDeviceEntry>,
+}
+
+/// `GET /collections/invites/{id}/invitee-devices`
+/// Returns all active devices (signing + hybrid KEM public keys + revocation-authority
+/// registration proof when available) for an `awaiting_approval` invite's invitee so
+/// Owner/Admin can cryptographically verify each sibling device before wrapping keys.
+pub async fn get_collection_invite_invitee_devices(
+    State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(invite_id): Path<String>,
+) -> Result<impl IntoResponse> {
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+    let caller_id = auth.identity_id;
+    let devices = state
+        .db_call_result(move |db| db.get_invitee_active_devices_for_invite(&invite_id, &caller_id))
+        .await?;
+    let entries = devices
+        .into_iter()
+        .map(|(device_id, pk, kem_pk, reg_proof, reg_ts)| InviteeDeviceEntry {
+            device_id,
+            verifying_key: hex::encode(pk),
+            kem_public_key: hex::encode(kem_pk),
+            registration_proof: reg_proof.map(hex::encode),
+            registration_timestamp: reg_ts,
+        })
+        .collect();
+    Ok(axum::Json(InviteeDevicesResponse { devices: entries }))
 }
 
 pub async fn approve_collection_invite(
@@ -820,6 +903,7 @@ pub async fn post_collection_ops(
             ops: stored.into_iter().map(op_to_proto).collect(),
             current_epoch,
             latest_seq,
+            has_more: false,
         }),
     ))
 }
@@ -829,6 +913,12 @@ pub struct GetOpsQuery {
     pub epoch: u64,
     #[serde(default)]
     pub after_seq: u64,
+    #[serde(default = "default_get_ops_limit")]
+    pub limit: u32,
+}
+
+fn default_get_ops_limit() -> u32 {
+    200
 }
 
 pub async fn get_collection_ops(
@@ -851,9 +941,15 @@ pub async fn get_collection_ops(
     )
     .await?;
 
-    let (ops, current_epoch, latest_seq) = state
+    let (ops, current_epoch, latest_seq, has_more) = state
         .db_call_result(move |db| {
-            db.get_collection_ops(&collection_id, &auth.identity_id, query.epoch, query.after_seq)
+            db.get_collection_ops(
+                &collection_id,
+                &auth.identity_id,
+                query.epoch,
+                query.after_seq,
+                query.limit,
+            )
         })
         .await?;
 
@@ -861,6 +957,7 @@ pub async fn get_collection_ops(
         ops: ops.into_iter().map(op_to_proto).collect(),
         current_epoch,
         latest_seq,
+        has_more,
     }))
 }
 
@@ -906,16 +1003,26 @@ pub async fn put_collection_snapshot(
         .map_err(|e| Error::BadRequest(format!("Invalid collection_id UUID: {e}")))?;
     let created_at_nanos = parse_rfc3339_nanos(&payload.created_at)?;
 
-    // Strictly bind signer_verifying_key to an active device key (no root_public_key fallback)
+    // Strictly bind signer_device_id and signer_verifying_key to the authenticated active device
+    if !payload.signer_device_id.is_empty() && payload.signer_device_id != auth.device_id {
+        return Err(Error::Auth(
+            "Snapshot signer_device_id does not match authenticated device".to_string(),
+        ));
+    }
+    let effective_signer_device = auth.device_id.clone();
     let signer_vk_bytes = payload.signer_verifying_key.clone();
-    let signer_owner = state
-        .db_call(move |db| db.get_identity_by_active_device_key(&signer_vk_bytes))
+    let auth_dev_check = auth.device_id.clone();
+    let auth_id_check = identity_id.clone();
+    let device_pk_opt = state
+        .db_call(move |db| db.get_active_device_public_key(&auth_dev_check, &auth_id_check))
         .await?;
-    match signer_owner {
-        Some(info) if info.id == identity_id => {}
+    match device_pk_opt {
+        Some(pk)
+            if pk.len() == signer_vk_bytes.len()
+                && pk.iter().zip(&signer_vk_bytes).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 => {}
         _ => {
             return Err(Error::Auth(
-                "Snapshot signer_verifying_key does not belong to an active device of authenticated identity".to_string(),
+                "Snapshot signer_verifying_key does not match authenticated active device key".to_string(),
             ));
         }
     }
@@ -941,7 +1048,7 @@ pub async fn put_collection_snapshot(
         payload.allow_offline_access,
         payload.rotation_pending,
         &effective_signer_identity,
-        &payload.signer_device_id,
+        &effective_signer_device,
         &payload.signer_verifying_key,
         created_at_nanos,
         &payload.snapshot_blob,
@@ -962,7 +1069,7 @@ pub async fn put_collection_snapshot(
         allow_offline_access: payload.allow_offline_access,
         rotation_pending: payload.rotation_pending,
         signer_identity_id: effective_signer_identity,
-        signer_device_id: payload.signer_device_id,
+        signer_device_id: effective_signer_device,
         signer_verifying_key: payload.signer_verifying_key,
         snapshot_blob: payload.snapshot_blob,
         signature: payload.signature,
@@ -1106,6 +1213,40 @@ pub async fn tombstone_collection(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn get_collection_tombstone(
+    State(state): State<Arc<AppState>>,
+    Extension(client_cert): Extension<TlsVerifiedClientCert>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    Path(collection_id): Path<String>,
+) -> Result<impl IntoResponse> {
+    let auth = crate::auth::authenticate_device(
+        &state,
+        &client_cert,
+        &headers,
+        method.as_str(),
+        uri.path(),
+        &[],
+        false,
+    )
+    .await?;
+
+    let row = state
+        .db_call_result(move |db| db.get_collection_tombstone(&collection_id, &auth.identity_id))
+        .await?
+        .ok_or(Error::NotFound)?;
+
+    Ok(Protobuf(CollectionTombstone {
+        collection_id: row.collection_id,
+        deleted_by_identity_id: row.deleted_by_identity_id,
+        deleted_by_device_id: row.deleted_by_device_id,
+        tombstone_blob: row.tombstone_blob,
+        signature: row.signature,
+        deleted_at: row.deleted_at,
+    }))
+}
+
 pub async fn init_collection_attachment(
     State(state): State<Arc<AppState>>,
     Extension(client_cert): Extension<TlsVerifiedClientCert>,
@@ -1192,12 +1333,21 @@ pub async fn put_attachment_chunk(
             db.require_attachment_uploader(&cid_check, &att_check, &auth.identity_id)
         })
         .await?;
-
     if rec.status != "uploading" {
         return Err(Error::Conflict(format!(
             "Attachment is not accepting chunks in status '{}'",
             rec.status
         )));
+    }
+    if let Some(ref exp) = rec.expires_at {
+        let exp_dt = chrono::DateTime::parse_from_rfc3339(exp.trim()).map_err(|_| {
+            Error::Conflict("Attachment upload session has invalid expiration".to_string())
+        })?;
+        if exp_dt.with_timezone(&chrono::Utc) <= chrono::Utc::now() {
+            return Err(Error::Conflict(
+                "Attachment upload session has expired".to_string(),
+            ));
+        }
     }
     if chunk_index >= rec.total_chunks {
         return Err(Error::BadRequest(format!(
@@ -1205,9 +1355,18 @@ pub async fn put_attachment_chunk(
             rec.total_chunks
         )));
     }
-    if req.ciphertext.len() > (rec.chunk_size as usize).saturating_add(AEAD_OVERHEAD_BYTES) {
+    // Enforce exact per-chunk plaintext bounds matching declared total_bytes (prevents quota amplification).
+    let expected_plain_len = if chunk_index + 1 < rec.total_chunks {
+        rec.chunk_size as u64
+    } else {
+        rec.total_bytes
+            .saturating_sub((chunk_index as u64).saturating_mul(rec.chunk_size as u64))
+    };
+    if req.ciphertext.len() != (expected_plain_len as usize).saturating_add(AEAD_OVERHEAD_BYTES) {
         return Err(Error::BadRequest(format!(
-            "Chunk ciphertext exceeds chunk_size + {AEAD_OVERHEAD_BYTES} bytes"
+            "Chunk {chunk_index} ciphertext size mismatch: expected {} bytes, got {}",
+            (expected_plain_len as usize).saturating_add(AEAD_OVERHEAD_BYTES),
+            req.ciphertext.len()
         )));
     }
 
@@ -1215,16 +1374,41 @@ pub async fn put_attachment_chunk(
     let cid_put = collection_id.clone();
     let sha = req.sha256.clone();
     let ct = req.ciphertext;
-    let committed_count = state
+    let (newly_inserted, committed_count) = state
         .attachments_call(move |adb| {
-            adb.put_chunk(&att_put, &cid_put, chunk_index, &ct, &sha)?;
-            adb.count_committed_chunks(&att_put)
+            let inserted = adb.put_chunk(&att_put, &cid_put, chunk_index, &ct, &sha)?;
+            let count = adb.count_committed_chunks(&cid_put, &att_put)?;
+            Ok((inserted, count))
         })
         .await?;
 
-    let _ = state
-        .db_call_result(move |db| db.set_attachment_committed_chunks(&attachment_id, committed_count))
-        .await;
+    let cid_update = collection_id.clone();
+    let att_update = attachment_id.clone();
+    if let Err(e) = state
+        .db_call_result(move |db| {
+            db.set_attachment_committed_chunks(&cid_update, &att_update, committed_count)
+        })
+        .await
+    {
+        tracing::warn!(
+            "Failed to update committed_chunks for attachment {}/{} (newly_inserted={}): {}",
+            collection_id,
+            attachment_id,
+            newly_inserted,
+            e
+        );
+        // Only delete the chunk if WE inserted it (never delete an existing chunk on idempotent replay).
+        if newly_inserted {
+            let cid_cleanup = collection_id.clone();
+            let att_cleanup = attachment_id.clone();
+            let _ = state
+                .attachments_call(move |adb| {
+                    adb.delete_single_chunk(&cid_cleanup, &att_cleanup, chunk_index)
+                })
+                .await;
+        }
+        return Err(e);
+    }
 
     Ok(Protobuf(AttachmentChunkResponse {
         chunk_index,
@@ -1290,16 +1474,18 @@ pub async fn get_attachment_status(
     )
     .await?;
 
+    let cid_check = collection_id.clone();
     let att_check = attachment_id.clone();
     let rec = state
         .db_call_result(move |db| {
-            db.get_collection_attachment(&collection_id, &att_check, &auth.identity_id)
+            db.get_collection_attachment(&cid_check, &att_check, &auth.identity_id)
         })
         .await?;
 
+    let cid_idx = collection_id.clone();
     let att_idx = attachment_id.clone();
     let committed_indices = state
-        .attachments_call(move |adb| adb.committed_chunk_indices(&att_idx))
+        .attachments_call(move |adb| adb.committed_chunk_indices(&cid_idx, &att_idx))
         .await?;
 
     Ok(Protobuf(AttachmentStatusResponse {
@@ -1336,10 +1522,21 @@ pub async fn complete_collection_attachment(
             db.require_attachment_uploader(&cid_check, &att_check, &auth.identity_id)
         })
         .await?;
+    if let Some(ref exp) = rec.expires_at {
+        let exp_dt = chrono::DateTime::parse_from_rfc3339(exp.trim()).map_err(|_| {
+            Error::Conflict("Attachment upload session has invalid expiration".to_string())
+        })?;
+        if exp_dt.with_timezone(&chrono::Utc) <= chrono::Utc::now() {
+            return Err(Error::Conflict(
+                "Attachment upload session has expired".to_string(),
+            ));
+        }
+    }
 
+    let cid_count = collection_id.clone();
     let att_count = attachment_id.clone();
     let committed_chunks = state
-        .attachments_call(move |adb| adb.count_committed_chunks(&att_count))
+        .attachments_call(move |adb| adb.count_committed_chunks(&cid_count, &att_count))
         .await?;
     if committed_chunks != rec.total_chunks {
         return Err(Error::Conflict(format!(
@@ -1376,15 +1573,16 @@ pub async fn delete_collection_attachment(
     )
     .await?;
 
+    let cid_del = collection_id.clone();
     let att_db = attachment_id.clone();
     state
         .db_call_result(move |db| {
-            db.delete_collection_attachment(&collection_id, &att_db, &auth.identity_id)
+            db.delete_collection_attachment(&cid_del, &att_db, &auth.identity_id)
         })
         .await?;
 
     let _ = state
-        .attachments_call(move |adb| adb.delete_attachment_chunks(&attachment_id))
+        .attachments_call(move |adb| adb.delete_attachment_chunks(&collection_id, &attachment_id))
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
