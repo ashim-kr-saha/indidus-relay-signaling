@@ -140,8 +140,11 @@ fn verify_active_signer_key(vk_bytes: &[u8], transcript: &[u8], sig_bytes: &[u8]
         .map_err(|e| Error::BadRequest(format!("Invalid signer PQ verifying key: {e}")))?;
     let sig = crypto::HybridSignature::from_bytes(sig_bytes)
         .map_err(|e| Error::BadRequest(format!("Invalid PQ signature: {e}")))?;
-    vk.verify(transcript, &sig)
-        .map_err(|e| Error::Auth(format!("Invalid PQC signature over canonical transcript: {e}")))
+    vk.verify(transcript, &sig).map_err(|e| {
+        Error::Auth(format!(
+            "Invalid PQC signature over canonical transcript: {e}"
+        ))
+    })
 }
 
 fn invite_to_proto(i: crate::models::user::CollectionInviteResponse) -> CollectionInviteResponse {
@@ -300,15 +303,15 @@ pub async fn invite_to_collection(
 
     let created = state
         .db_call_result(move |db| {
-            db.create_collection_invite(
-                &c_id,
-                &i_id,
-                i_user.as_deref(),
-                &role,
-                &mode,
-                expires_at.as_deref(),
-                &ticket_blob,
-            )
+            db.create_collection_invite(&crate::db::NewCollectionInvite {
+                collection_id: &c_id,
+                inviter_identity_id: &i_id,
+                invitee_username: i_user.as_deref(),
+                role: &role,
+                mode: &mode,
+                expires_at: expires_at.as_deref(),
+                invite_ticket_blob: &ticket_blob,
+            })
         })
         .await?;
 
@@ -472,13 +475,15 @@ pub async fn get_collection_invite_invitee_devices(
         .await?;
     let entries = devices
         .into_iter()
-        .map(|(device_id, pk, kem_pk, reg_proof, reg_ts)| InviteeDeviceEntry {
-            device_id,
-            verifying_key: hex::encode(pk),
-            kem_public_key: hex::encode(kem_pk),
-            registration_proof: reg_proof.map(hex::encode),
-            registration_timestamp: reg_ts,
-        })
+        .map(
+            |(device_id, pk, kem_pk, reg_proof, reg_ts)| InviteeDeviceEntry {
+                device_id,
+                verifying_key: hex::encode(pk),
+                kem_public_key: hex::encode(kem_pk),
+                registration_proof: reg_proof.map(hex::encode),
+                registration_timestamp: reg_ts,
+            },
+        )
         .collect();
     Ok(axum::Json(InviteeDevicesResponse { devices: entries }))
 }
@@ -509,8 +514,11 @@ pub async fn approve_collection_invite(
         ApproveCollectionInviteRequest::decode(body)
             .map_err(|e| Error::BadRequest(e.to_string()))?
     };
-    let envelopes: Vec<CollectionKeyEnvelopeRecord> =
-        payload.envelopes.into_iter().map(envelope_from_proto).collect();
+    let envelopes: Vec<CollectionKeyEnvelopeRecord> = payload
+        .envelopes
+        .into_iter()
+        .map(envelope_from_proto)
+        .collect();
 
     let caller_id = auth.identity_id;
     let caller_dev = auth.device_id;
@@ -788,14 +796,22 @@ pub async fn put_collection_envelopes(
     )
     .await?;
 
-    let payload = CollectionKeyEnvelopesList::decode(body)
-        .map_err(|e| Error::BadRequest(e.to_string()))?;
-    let records: Vec<CollectionKeyEnvelopeRecord> =
-        payload.envelopes.into_iter().map(envelope_from_proto).collect();
+    let payload =
+        CollectionKeyEnvelopesList::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let records: Vec<CollectionKeyEnvelopeRecord> = payload
+        .envelopes
+        .into_iter()
+        .map(envelope_from_proto)
+        .collect();
 
     state
         .db_call_result(move |db| {
-            db.put_collection_envelopes(&collection_id, &auth.identity_id, &auth.device_id, &records)
+            db.put_collection_envelopes(
+                &collection_id,
+                &auth.identity_id,
+                &auth.device_id,
+                &records,
+            )
         })
         .await?;
 
@@ -822,8 +838,7 @@ pub async fn post_collection_ops(
     )
     .await?;
 
-    let batch =
-        CollectionOpsBatch::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let batch = CollectionOpsBatch::decode(body).map_err(|e| Error::BadRequest(e.to_string()))?;
     if batch.ops.is_empty() {
         return Err(Error::BadRequest(
             "CollectionOpsBatch must contain at least one op".to_string(),
@@ -1019,10 +1034,15 @@ pub async fn put_collection_snapshot(
     match device_pk_opt {
         Some(pk)
             if pk.len() == signer_vk_bytes.len()
-                && pk.iter().zip(&signer_vk_bytes).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 => {}
+                && pk
+                    .iter()
+                    .zip(&signer_vk_bytes)
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0 => {}
         _ => {
             return Err(Error::Auth(
-                "Snapshot signer_verifying_key does not match authenticated active device key".to_string(),
+                "Snapshot signer_verifying_key does not match authenticated active device key"
+                    .to_string(),
             ));
         }
     }
@@ -1053,7 +1073,11 @@ pub async fn put_collection_snapshot(
         created_at_nanos,
         &payload.snapshot_blob,
     );
-    verify_active_signer_key(&payload.signer_verifying_key, &transcript, &payload.signature)?;
+    verify_active_signer_key(
+        &payload.signer_verifying_key,
+        &transcript,
+        &payload.signature,
+    )?;
 
     let push_epoch = payload.epoch;
     let push_seq = payload.through_seq;

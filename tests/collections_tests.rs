@@ -76,6 +76,7 @@ fn build_create_req(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_op(
     collection_id: &str,
     epoch: u64,
@@ -197,6 +198,7 @@ fn build_tombstone(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn signed_send(
     client: &Client,
     method: reqwest::Method,
@@ -224,7 +226,11 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
     let diff = server.config.auth.registration_difficulty;
 
     // 1. Unauthenticated GET /capabilities
-    let cap_resp = client.get(server.url("/capabilities")).send().await.unwrap();
+    let cap_resp = client
+        .get(server.url("/capabilities"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(cap_resp.status(), StatusCode::OK);
     let caps = RelayCapabilitiesResponse::decode(cap_resp.bytes().await.unwrap()).unwrap();
     assert_eq!(caps.schema_version, 3);
@@ -553,7 +559,12 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
     .unwrap();
     let members = CollectionMembersList::decode(resp.bytes().await.unwrap()).unwrap();
     assert_eq!(members.members.len(), 3);
-    assert!(members.members.iter().any(|m| m.identity_id == carol_id && m.role == "viewer"));
+    assert!(
+        members
+            .members
+            .iter()
+            .any(|m| m.identity_id == carol_id && m.role == "viewer")
+    );
 
     // Viewer rejected (403) on POST /ops
     let ops_path = format!("/collections/{col_id}/ops");
@@ -575,7 +586,10 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
         &carol_dev,
         &carol_key,
         now_secs() + 15,
-        CollectionOpsBatch { ops: vec![viewer_op] }.encode_to_vec(),
+        CollectionOpsBatch {
+            ops: vec![viewer_op],
+        }
+        .encode_to_vec(),
     )
     .send()
     .await
@@ -583,8 +597,12 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // 5. Alice posts batch of 2 ops under epoch 1 -> seq 1, 2
-    let op1 = build_op(&col_id, 1, "op-1", &alice_id, &alice_dev, &fp_e1, b"ct1", &alice_key);
-    let op2 = build_op(&col_id, 1, "op-2", &alice_id, &alice_dev, &fp_e1, b"ct2", &alice_key);
+    let op1 = build_op(
+        &col_id, 1, "op-1", &alice_id, &alice_dev, &fp_e1, b"ct1", &alice_key,
+    );
+    let op2 = build_op(
+        &col_id, 1, "op-2", &alice_id, &alice_dev, &fp_e1, b"ct2", &alice_key,
+    );
     let resp = signed_send(
         &client,
         reqwest::Method::POST,
@@ -593,7 +611,10 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
         &alice_dev,
         &alice_key,
         now_secs() + 16,
-        CollectionOpsBatch { ops: vec![op1, op2] }.encode_to_vec(),
+        CollectionOpsBatch {
+            ops: vec![op1, op2],
+        }
+        .encode_to_vec(),
     )
     .send()
     .await
@@ -672,7 +693,9 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Offline op tagged epoch=1 returns 409 EPOCH_STALE
-    let stale_op = build_op(&col_id, 1, "op-stale", &bob_id, &bob_dev, &fp_e1, b"ct-old", &bob_key);
+    let stale_op = build_op(
+        &col_id, 1, "op-stale", &bob_id, &bob_dev, &fp_e1, b"ct-old", &bob_key,
+    );
     let resp = signed_send(
         &client,
         reqwest::Method::POST,
@@ -681,7 +704,10 @@ async fn test_capabilities_invites_approval_4_roles_cas_ops_and_tombstone() {
         &bob_dev,
         &bob_key,
         now_secs() + 19,
-        CollectionOpsBatch { ops: vec![stale_op] }.encode_to_vec(),
+        CollectionOpsBatch {
+            ops: vec![stale_op],
+        }
+        .encode_to_vec(),
     )
     .send()
     .await
@@ -1435,9 +1461,8 @@ async fn test_invitee_devices_returns_registration_proof_and_enforces_auth() {
     let dev2_pk_hex = hex::encode(dev2_sk.verifying_key().as_bytes());
     let dev2_kem_hex = hex::encode(dev2_kem.public_key().as_bytes());
     let ts = now_secs().to_string();
-    let proof_msg = format!(
-        "REGISTER_DEVICE|{invitee_id}|dev-invuser-2|{dev2_pk_hex}|{dev2_kem_hex}|{ts}"
-    );
+    let proof_msg =
+        format!("REGISTER_DEVICE|{invitee_id}|dev-invuser-2|{dev2_pk_hex}|{dev2_kem_hex}|{ts}");
     let reg_proof_hex = hex::encode(invitee_key1.sign(proof_msg.as_bytes()).as_bytes());
     let reg_dev2 = RegisterDeviceRequest {
         identity_id: invitee_id.clone(),

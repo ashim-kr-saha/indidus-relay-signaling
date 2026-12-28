@@ -20,6 +20,19 @@ pub const RELAY_SCHEMA_VERSION: u32 = 3;
 
 pub type DbPool = Pool<SqliteConnectionManager>;
 
+type IdentityAuthorityRow = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>, i64);
+type ExistingCollectionOpRow = (u64, u64, String, String, Vec<u8>, Vec<u8>, Vec<u8>, String);
+
+pub struct NewCollectionInvite<'a> {
+    pub collection_id: &'a str,
+    pub inviter_identity_id: &'a str,
+    pub invitee_username: Option<&'a str>,
+    pub role: &'a str,
+    pub mode: &'a str,
+    pub expires_at: Option<&'a str>,
+    pub invite_ticket_blob: &'a [u8],
+}
+
 #[derive(Debug)]
 struct SqliteConnectionCustomizer;
 
@@ -352,7 +365,10 @@ impl Db {
 
         // Backfill device registration proof columns on pre-existing dev databases.
         let _ = conn.execute("ALTER TABLE devices ADD COLUMN registration_proof BLOB", []);
-        let _ = conn.execute("ALTER TABLE devices ADD COLUMN registration_timestamp TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN registration_timestamp TEXT",
+            [],
+        );
 
         info!("Database schema initialized successfully.");
         Ok(())
@@ -1530,12 +1546,11 @@ impl Db {
     /// Explicitly creates a collection record and enrolls the creator as active `owner`
     /// with their current recovery tuple pinned from `identities`. Rejects tombstoned or
     /// already-existing `collection_id` values.
-    pub fn create_collection(
-        &self,
-        collection_id: &str,
-        creator_identity_id: &str,
-    ) -> Result<()> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+    pub fn create_collection(&self, collection_id: &str, creator_identity_id: &str) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let tombstoned: Option<i64> = tx
@@ -1562,12 +1577,7 @@ impl Db {
             return Err(Error::Conflict("Collection already exists".to_string()));
         }
 
-        let (rev_pk, rec_pk, sss_pk, rev_epoch): (
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            i64,
-        ) = tx
+        let (rev_pk, rec_pk, sss_pk, rev_epoch): IdentityAuthorityRow = tx
             .query_row(
                 "SELECT revocation_authority_pk, recovery_authority_pk, sss_recovery_pk, revocation_epoch \
                  FROM identities WHERE id = ?1",
@@ -1611,14 +1621,15 @@ impl Db {
 
     pub fn create_collection_invite(
         &self,
-        collection_id: &str,
-        inviter_identity_id: &str,
-        invitee_username: Option<&str>,
-        role: &str,
-        mode: &str,
-        expires_at: Option<&str>,
-        invite_ticket_blob: &[u8],
+        params: &NewCollectionInvite<'_>,
     ) -> Result<CollectionInviteResponse> {
+        let collection_id = params.collection_id;
+        let inviter_identity_id = params.inviter_identity_id;
+        let invitee_username = params.invitee_username;
+        let role = params.role;
+        let mode = params.mode;
+        let expires_at = params.expires_at;
+        let invite_ticket_blob = params.invite_ticket_blob;
         let normalized_role = role.trim().to_ascii_lowercase();
         if !matches!(
             normalized_role.as_str(),
@@ -1643,7 +1654,10 @@ impl Db {
             )));
         }
 
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let tombstoned: Option<i64> = tx
@@ -1780,7 +1794,10 @@ impl Db {
         invite_id: &str,
         caller_identity_id: &str,
     ) -> Result<Option<CollectionInviteResponse>> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let row: Option<(
             CollectionInviteResponse,
             String,
@@ -1840,7 +1857,10 @@ impl Db {
         scope: &str,
         collection_id: Option<&str>,
     ) -> Result<Vec<CollectionInviteResponse>> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let normalized_scope = if scope.trim().is_empty() {
             "inbox"
         } else {
@@ -1884,7 +1904,8 @@ impl Db {
                      ORDER BY CASE WHEN i.status = 'accepted' THEN 1 ELSE 0 END, i.created_at DESC \
                      LIMIT 200",
                 )?;
-                let rows = stmt.query_map(rusqlite::params![identity_id, collection_id], map_row)?;
+                let rows =
+                    stmt.query_map(rusqlite::params![identity_id, collection_id], map_row)?;
                 for r in rows {
                     invites.push(r?);
                 }
@@ -1904,7 +1925,8 @@ impl Db {
                      ORDER BY CASE WHEN i.status = 'accepted' THEN 1 ELSE 0 END, i.created_at DESC \
                      LIMIT 200",
                 )?;
-                let rows = stmt.query_map(rusqlite::params![identity_id, collection_id], map_row)?;
+                let rows =
+                    stmt.query_map(rusqlite::params![identity_id, collection_id], map_row)?;
                 for r in rows {
                     invites.push(r?);
                 }
@@ -1932,7 +1954,10 @@ impl Db {
                 "acceptance_blob must not be empty".to_string(),
             ));
         }
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let row: Option<(String, String)> = tx
@@ -1990,7 +2015,10 @@ impl Db {
         invite_id: &str,
         caller_identity_id: &str,
     ) -> Result<Vec<(String, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<String>)>> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let invite_row: Option<(String, Option<String>, String, String)> = conn
             .query_row(
                 "SELECT collection_id, invitee_identity_id, role, status \
@@ -2057,7 +2085,10 @@ impl Db {
         caller_device_id: &str,
         envelopes: &[CollectionKeyEnvelopeRecord],
     ) -> Result<(String, String)> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let invite_row: Option<(String, Option<String>, String, String, String)> = tx
@@ -2121,12 +2152,7 @@ impl Db {
             }
         }
 
-        let (rev_pk, rec_pk, sss_pk, rev_epoch): (
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            i64,
-        ) = tx
+        let (rev_pk, rec_pk, sss_pk, rev_epoch): IdentityAuthorityRow = tx
             .query_row(
                 "SELECT revocation_authority_pk, recovery_authority_pk, sss_recovery_pk, revocation_epoch \
                  FROM identities WHERE id = ?1",
@@ -2247,8 +2273,15 @@ impl Db {
         Ok((collection_id, invitee_identity_id))
     }
 
-    pub fn decline_collection_invite(&self, invite_id: &str, caller_identity_id: &str) -> Result<()> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+    pub fn decline_collection_invite(
+        &self,
+        invite_id: &str,
+        caller_identity_id: &str,
+    ) -> Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let row: Option<(String, Option<String>, String)> = tx
@@ -2291,8 +2324,15 @@ impl Db {
         Ok(())
     }
 
-    pub fn cancel_collection_invite(&self, invite_id: &str, caller_identity_id: &str) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+    pub fn cancel_collection_invite(
+        &self,
+        invite_id: &str,
+        caller_identity_id: &str,
+    ) -> Result<bool> {
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let row: Option<(String, String, String)> = tx
@@ -2376,7 +2416,10 @@ impl Db {
         caller_identity_id: &str,
         target_member: &str,
     ) -> Result<bool> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let caller_role: Option<String> = tx
@@ -2488,7 +2531,10 @@ impl Db {
             )));
         }
 
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let caller_role: Option<String> = tx
@@ -2584,7 +2630,10 @@ impl Db {
         identity_id: &str,
         device_id: &str,
     ) -> Result<Vec<CollectionKeyEnvelopeRecord>> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let is_member: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM collection_members \
@@ -2638,7 +2687,10 @@ impl Db {
                 "At least one envelope is required".to_string(),
             ));
         }
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let caller_role: Option<String> = tx
@@ -2708,7 +2760,9 @@ impl Db {
                     "Envelope sender_verifying_key does not match caller device key".to_string(),
                 ));
             }
-            if !is_manager && (env.identity_id != caller_identity_id || env.device_id != caller_device_id) {
+            if !is_manager
+                && (env.identity_id != caller_identity_id || env.device_id != caller_device_id)
+            {
                 return Err(Error::Auth(
                     "Non-manager devices may only wrap keys for their own device".to_string(),
                 ));
@@ -2784,7 +2838,10 @@ impl Db {
             ));
         }
 
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let tombstoned: Option<i64> = tx
@@ -2835,8 +2892,8 @@ impl Db {
                 },
             )
             .optional()?;
-        let (current_epoch, current_through_seq, rotation_generation, current_fp) =
-            snap_state.ok_or_else(|| {
+        let (current_epoch, current_through_seq, rotation_generation, current_fp) = snap_state
+            .ok_or_else(|| {
                 Error::BadRequest("Collection has no initial snapshot yet".to_string())
             })?;
 
@@ -2886,7 +2943,7 @@ impl Db {
             }
 
             // Idempotent replay ACK when an identical (collection_id, op_id) already exists.
-            let existing: Option<(u64, u64, String, String, Vec<u8>, Vec<u8>, Vec<u8>, String)> = tx
+            let existing: Option<ExistingCollectionOpRow> = tx
                 .query_row(
                     "SELECT epoch, seq, signer_identity_id, signer_device_id, epoch_key_fingerprint, encrypted_op, signature, created_at \
                      FROM collection_ops WHERE collection_id = ?1 AND op_id = ?2",
@@ -2994,7 +3051,10 @@ impl Db {
         after_seq: u64,
         limit: u32,
     ) -> Result<(Vec<CollectionOpRecord>, u64, u64, bool)> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let is_member: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM collection_members \
@@ -3080,7 +3140,10 @@ impl Db {
             ));
         }
 
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let tombstoned: Option<i64> = tx
@@ -3193,12 +3256,11 @@ impl Db {
                     });
                 }
                 resolved_rotation_generation = prev_rot_gen.max(record.rotation_generation);
-                resolved_rotation_pending =
-                    if record.rotation_generation < prev_rot_gen {
-                        true
-                    } else {
-                        prev_rot_pending || record.rotation_pending
-                    };
+                resolved_rotation_pending = if record.rotation_generation < prev_rot_gen {
+                    true
+                } else {
+                    prev_rot_pending || record.rotation_pending
+                };
                 tx.execute(
                     "DELETE FROM collection_ops WHERE collection_id = ?1 AND epoch = ?2 AND seq <= ?3",
                     rusqlite::params![
@@ -3239,7 +3301,10 @@ impl Db {
             {
                 return Err(Error::BadRequest(format!(
                     "Initial collection snapshot must start at epoch 1 with parent_epoch=0, parent_through_seq=0, through_seq=0 (got epoch={}, parent_epoch={}, parent_through_seq={}, through_seq={})",
-                    record.epoch, record.parent_epoch, record.parent_through_seq, record.through_seq
+                    record.epoch,
+                    record.parent_epoch,
+                    record.parent_through_seq,
+                    record.through_seq
                 )));
             }
             let (pending_rot_gen, pending_rot): (u64, bool) = tx.query_row(
@@ -3309,7 +3374,10 @@ impl Db {
         caller_identity_id: &str,
         collection_id: &str,
     ) -> Result<Option<CollectionSnapshotRecord>> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let is_member: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM collection_members \
@@ -3362,7 +3430,10 @@ impl Db {
         collection_id: &str,
         caller_identity_id: &str,
     ) -> Result<Option<CollectionTombstoneRecord>> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         conn.query_row(
             "SELECT t.collection_id, t.deleted_by_identity_id, t.deleted_by_device_id, \
                     t.tombstone_blob, t.signature, t.deleted_at \
@@ -3393,7 +3464,10 @@ impl Db {
         caller_identity_id: &str,
         record: &CollectionTombstoneRecord,
     ) -> Result<Vec<String>> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let role: Option<String> = tx
@@ -3491,7 +3565,10 @@ impl Db {
             )));
         }
 
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let col_exists: Option<i64> = tx
@@ -3595,8 +3672,8 @@ impl Db {
         }
 
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let expires_at =
-            (Utc::now() + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expires_at = (Utc::now() + chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         tx.execute(
             "INSERT INTO collection_attachments \
              (attachment_id, collection_id, item_id, epoch, epoch_key_fingerprint, wrapped_attachment_key, \
@@ -3638,7 +3715,10 @@ impl Db {
         attachment_id: &str,
         caller_identity_id: &str,
     ) -> Result<CollectionAttachmentRecord> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let is_member: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM collection_members \
@@ -3691,8 +3771,12 @@ impl Db {
         attachment_id: &str,
         caller_identity_id: &str,
     ) -> Result<CollectionAttachmentRecord> {
-        let rec = self.get_collection_attachment(collection_id, attachment_id, caller_identity_id)?;
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let rec =
+            self.get_collection_attachment(collection_id, attachment_id, caller_identity_id)?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let role: Option<String> = conn
             .query_row(
                 "SELECT role FROM collection_members \
@@ -3719,7 +3803,10 @@ impl Db {
         attachment_id: &str,
         committed_chunks: u32,
     ) -> Result<()> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         let updated = conn.execute(
             "UPDATE collection_attachments SET committed_chunks = ?1, updated_at = ?2 \
@@ -3745,7 +3832,10 @@ impl Db {
         attachment_id: &str,
         committed_chunks: u32,
     ) -> Result<()> {
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         let updated = conn.execute(
             "UPDATE collection_attachments \
@@ -3768,8 +3858,12 @@ impl Db {
         attachment_id: &str,
         caller_identity_id: &str,
     ) -> Result<()> {
-        let _ = self.require_attachment_uploader(collection_id, attachment_id, caller_identity_id)?;
-        let conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let _ =
+            self.require_attachment_uploader(collection_id, attachment_id, caller_identity_id)?;
+        let conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         conn.execute(
             "DELETE FROM collection_attachments WHERE attachment_id = ?1 AND collection_id = ?2",
             [attachment_id, collection_id],
@@ -3782,7 +3876,10 @@ impl Db {
     pub fn sweep_expired_uploading_and_list_live_attachments(
         &self,
     ) -> Result<HashSet<(String, String)>> {
-        let mut conn = self.pool.get().map_err(|e| Error::Internal(e.to_string()))?;
+        let mut conn = self
+            .pool
+            .get()
+            .map_err(|e| Error::Internal(e.to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         tx.execute(
